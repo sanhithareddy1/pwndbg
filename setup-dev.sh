@@ -5,7 +5,7 @@ source "$(dirname "$0")/scripts/common.sh"
 
 echo "# --------------------------------------"
 echo "# Install testing tools."
-echo "# Only works with Ubuntu / APT or Arch / Pacman."
+echo "# Supports Ubuntu / APT, Arch / Pacman, Fedora / DNF, and Void / XBPS."
 echo "# --------------------------------------"
 
 help_and_exit() {
@@ -87,10 +87,10 @@ install_apt() {
         nasm \
         gcc \
         libc6-dev \
+        libc6-dbg \
         curl \
         wget \
         build-essential \
-        gdb \
         gdb-multiarch \
         parallel \
         qemu-system-x86 \
@@ -139,12 +139,10 @@ EOF
     sudo pacman -Syu --noconfirm || true
     sudo pacman -S --needed --noconfirm \
         nasm \
-        gcc \
         glibc-debug \
-        curl \
-        wget \
+        lib32-glibc \
         base-devel \
-        gdb \
+        wget \
         parallel \
         musl
 
@@ -157,41 +155,80 @@ install_dnf() {
     sudo dnf upgrade || true
     sudo dnf install -y \
         nasm \
-        gcc \
         curl \
         wget \
-        gdb \
+        musl-gcc \
         parallel \
+        qemu-system-x86 \
         qemu-system-arm \
         qemu-user
+
+    # Some tests require i386 libc/ld, eg: test_smallbins_sizes_32bit_big
+    if uname -m | grep -q x86_64; then
+        sudo dnf -y install glibc.i686
+        sudo dnf -y debuginfo-install glibc.i686
+    fi
 
     command -v go &> /dev/null || sudo dnf install -y go
 
     if [[ "$1" != "" ]]; then
-        sudo dnf install shfmt
+        sudo dnf install -y shfmt
     fi
 }
 
-install_jemalloc() {
+install_xbps() {
+    # glibc-dbg is in Void's official debug repository.
+    sudo xbps-install -Sy void-repo-debug
+    sudo xbps-install -Sy \
+        nasm \
+        base-devel \
+        gdb \
+        python3-devel \
+        glibc-dbg \
+        curl \
+        wget \
+        parallel \
+        qemu-system-amd64 \
+        qemu-system-i386 \
+        qemu-system-arm \
+        qemu-system-aarch64 \
+        qemu-user \
+        iproute2 \
+        musl-bootstrap \
+        shfmt
 
-    # Check if jemalloc is already installed
-    if command -v jemalloc-config &> /dev/null; then
+    # The multilib repository is optional and must be enabled by the user.
+    if uname -m | grep -q x86_64 && xbps-query -R -p pkgver glibc-32bit &> /dev/null; then
+        sudo xbps-install -Sy glibc-32bit libgcc-32bit
+    fi
+
+    command -v go &> /dev/null || sudo xbps-install -Sy go
+}
+
+install_jemalloc() {
+    JEMALLOC_STAGE="${HOME}/.cache/pwndbg/jemalloc"
+
+    # Check if jemalloc is already installed and has support for static linking (the arch package doesn't)
+    if command -v jemalloc-config &> /dev/null && [ -f "$(jemalloc-config --libdir)/libjemalloc.a" ]; then
         echo "Jemalloc already installed. Skipping build and install."
+    elif [ -n "${GITHUB_ACTIONS}" ] && [ -d "${JEMALLOC_STAGE}" ]; then
+        echo "Installing jemalloc from cached build at ${JEMALLOC_STAGE}..."
+        sudo cp -a "${JEMALLOC_STAGE}/." /
     else
         echo "Jemalloc not found in system. Downloading, configuring, building, and installing..."
 
-        # Install jemalloc version 5.3.0
-        JEMALLOC_TAR_URL="https://github.com/jemalloc/jemalloc/releases/download/5.3.0/jemalloc-5.3.0.tar.bz2"
-        JEMALLOC_TAR_SHA256="2db82d1e7119df3e71b7640219b6dfe84789bc0537983c3b7ac4f7189aecfeaa"
-        JEMALLOC_TAR_PATH="/tmp/jemalloc-5.3.0.tar.bz2"
-        JEMALLOC_EXTRACT_PATH="/tmp/jemalloc-5.3.0"
+        # Install jemalloc version 5.3.1
+        JEMALLOC_TAR_URL="https://github.com/jemalloc/jemalloc/releases/download/5.3.1/jemalloc-5.3.1.tar.bz2"
+        JEMALLOC_TAR_SHA256="3826bc80232f22ed5c4662f3034f799ca316e819103bdc7bb99018a421706f92"
+        JEMALLOC_TAR_PATH="/tmp/jemalloc-5.3.1.tar.bz2"
+        JEMALLOC_EXTRACT_PATH="/tmp/jemalloc-5.3.1"
 
         # Check if jemalloc tarball already exists and has the correct checksum
         if [ -f "${JEMALLOC_TAR_PATH}" ]; then
             ACTUAL_SHA256=$(sha256sum "${JEMALLOC_TAR_PATH}" | cut -d' ' -f1)
             if [ "${ACTUAL_SHA256}" != "${JEMALLOC_TAR_SHA256}" ]; then
                 echo "Jemalloc tarball exists but has incorrect checksum. Re-downloading..."
-                curl --location --output "${JEMALLOC_TAR_PATH}" "${JEMALLOC_TAR_URL}"
+                curl --fail --location --retry 3 --retry-connrefused --output "${JEMALLOC_TAR_PATH}" "${JEMALLOC_TAR_URL}"
                 ACTUAL_SHA256=$(sha256sum "${JEMALLOC_TAR_PATH}" | cut -d' ' -f1)
                 if [ "${ACTUAL_SHA256}" != "${JEMALLOC_TAR_SHA256}" ]; then
                     echo "Jemalloc binary checksum mismatch after re-download."
@@ -204,7 +241,7 @@ install_jemalloc() {
             fi
         else
             echo "Downloading jemalloc..."
-            curl --location --output "${JEMALLOC_TAR_PATH}" "${JEMALLOC_TAR_URL}"
+            curl --fail --location --retry 3 --retry-connrefused --output "${JEMALLOC_TAR_PATH}" "${JEMALLOC_TAR_URL}"
             ACTUAL_SHA256=$(sha256sum "${JEMALLOC_TAR_PATH}" | cut -d' ' -f1)
             if [ "${ACTUAL_SHA256}" != "${JEMALLOC_TAR_SHA256}" ]; then
                 echo "Jemalloc binary checksum mismatch"
@@ -223,9 +260,16 @@ install_jemalloc() {
         fi
 
         pushd "${JEMALLOC_EXTRACT_PATH}"
-        ./configure
+        # jemalloc's C++ integration (jemalloc_cpp.cpp) fails to build against newer
+        # libstdc++ (e.g. Arch's GCC), and pwndbg's tests don't use it, so disable it.
+        ./configure --disable-cxx
         make
-        sudo make install
+        if [ -n "${GITHUB_ACTIONS}" ]; then
+            make install DESTDIR="${JEMALLOC_STAGE}"
+            sudo cp -a "${JEMALLOC_STAGE}/." /
+        else
+            sudo make install
+        fi
         popd
 
         echo "Jemalloc installation complete."
@@ -272,6 +316,9 @@ if linux; then
                 echo ${VERSION_ID} version
             )
             install_dnf $fedora_version
+            ;;
+        "void")
+            install_xbps
             ;;
         *) # we can add more install command for each distros.
             echo "\"$distro\" is not supported distro. Will search for 'apt' or 'pacman' package managers."

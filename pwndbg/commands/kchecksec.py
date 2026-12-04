@@ -4,8 +4,8 @@ import argparse
 from typing import NamedTuple
 
 import pwndbg.aglib.kernel
-import pwndbg.color.message as M
 import pwndbg.commands
+from pwndbg.color import message
 from pwndbg.commands import CommandCategory
 
 
@@ -107,15 +107,15 @@ parser = argparse.ArgumentParser(description="Checks for kernel hardening config
 @pwndbg.commands.OnlyWhenQemuKernel
 @pwndbg.commands.OnlyWhenPagingEnabled
 def kchecksec() -> None:
-    kconfig = pwndbg.aglib.kernel.kconfig()
+    kconfig = pwndbg.aglib.kernel.kconfig_mod.kconfig()
 
     options = _hardening_options + _arch_hardening_options.get(pwndbg.aglib.arch.name, [])
     for opt in options:
         config_name = opt.name
         val = kconfig.get(config_name)
-        color_func = M.error
+        color_func = message.error
         if (opt.desired and val) or (not opt.desired and not val):
-            color_func = M.success
+            color_func = message.success
 
         if val:
             print(color_func(f"CONFIG_{config_name} = {val}"))

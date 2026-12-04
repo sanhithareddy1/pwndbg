@@ -14,16 +14,17 @@ For common tasks see:
 
 Regardless of the contents of your PR, you will need to [lint](#linting) and [test](#running-tests) your code so make sure to read those sections. It is also likely you will need to [update the documentation](#updating-documentation).
 
-Read [General developer notes](dev-notes.md) to get more familiar with the various systems in place in Pwndbg. If you have any questions don't hesitate to ask us on our [discord server](https://discord.gg/x47DssnGwm)!
+Read [General developer notes](dev-notes.md) to get more familiar with the various systems in place in Pwndbg. See also the [common pitfalls](common-pitfalls.md) that we see contributors fall into. If you have any questions don't hesitate to ask us on our [discord server](https://discord.gg/x47DssnGwm)!
 ## Linting
-The `lint.sh` script runs isort, ruff, shfmt, and vermin. isort and ruff (mostly) are able to automatically fix any issues they detect. You may apply all available fixes by running
+The `lint.sh` script runs ruff, shfmt, and vermin. ruff is (mostly) able to automatically fix issues that it detects. You may apply all available fixes by running
 ```{.bash .copy}
 ./lint.sh -f
 ```
 !!! note
     You can find the configuration files for these tools in `pyproject.toml` or by checking the arguments passed inside `lint.sh`.
+    You can also run `./lint.sh -fo` to skip vermin and mypy, allowing for a quicker lint.
 
-When submitting a PR, the continuous integration (CI) job defined in `.github/workflows/lint.yml` will verify that running `./lint.sh` succeeds, otherwise the job will fail and we won't be able to merge your PR.
+When submitting a PR, the continuous integration (CI) job defined in `.github/workflows/lint.yml` will verify that running `./lint.sh` succeeds. Furthermore, you must not increase the number of `mypy --strict --strict-optional` errors as compared to the `dev` branch (see `.github/workflows/lint.sh`). Otherwise the job will fail and we won't be able to merge your PR. Make sure to have a type checker (mypy --strict --strict-optional, pyright, ty, pyrefly, ...) running in your python editor / IDE.
 
 It is recommended to enable the pre-push git hook to run the lint if you haven't already done so. You may re-run `./setup-dev.sh` to set it.
 ## Running tests
@@ -32,13 +33,13 @@ Your PR will not be merged without passing the testing CI. Moreover, it is highl
 To run the tests in the same environment as the testing CI, you can use the following docker commands.
 ```{.bash .copy}
 # General (x86_64) test suite
-docker compose run --rm --build ubuntu24.04-mount ./tests.sh -d gdb -g gdb
+docker compose run --rm ubuntu24.04-mount ./tests.sh -d gdb -g dbg
 # Cross-architecture tests
-docker compose run --rm --build ubuntu24.04-mount ./tests.sh -d gdb -g cross-arch-user
+docker compose run --rm ubuntu24.04-mount ./tests.sh -d gdb -g cross-arch-user
 # Kernel tests (x86_64 and aarch64)
-docker compose run --rm --build ubuntu24.04-mount ./kernel-tests.sh
+docker compose run --rm ubuntu24.04-mount ./kernel-tests.sh
 # Unit tests
-docker compose run --rm --build ubuntu24.04-mount ./unit-tests.sh
+docker compose run --rm ubuntu24.04-mount ./unit-tests.sh
 ```
 This comes in handy particularly for cross-architecture tests because the docker environment has all the cross-compilers installed. The active `pwndbg` directory is mounted, preventing the need for a full rebuild whenever you update the codebase.
 
@@ -63,7 +64,7 @@ If you wish to improve Pwndbg support for your distribution (or the testing infr
 The commands are analogous to the docker commands.
 ```{.bash .copy}
 # General (x86_64) test suite
-./tests.sh -d gdb -g gdb
+./tests.sh -d gdb -g dbg
 # Cross-architecture tests
 ./tests.sh -d gdb -g cross-arch-user
 # Kernel tests (x86_64 and aarch64)
@@ -97,12 +98,6 @@ If you wish to preview the documentation locally, you may do so by running:
 ```{.bash .copy}
 ./scripts/docs-live.sh
 ```
-The build will take some time due to the `Source` section being built. You may disable this by temporarily commenting these lines
-```
-  - api-autonav:
-      modules: ['pwndbg']
-      nav_section_title: "Source"
-```
-in the `mkdocs.yml` file. This will provide much faster build times (but make sure not to commit those changes!). Visit `http://127.0.0.1:8000/pwndbg/` to see the docs. Note that the `Home` section will not be available (it is generated in the CI by copying the README.md), and the site will lack the version selector.
+Visit `http://127.0.0.1:8000/pwndbg/` to see the docs. Note that the `Home` section will not be available (it is generated in the CI by copying the README.md), and the site will lack the version selector.
 
 [^1]: Actually, the `./docs/configuration/index.md` file is hand-written, and the intro text to the `./docs/functions/index.md` file is defined in the doc generating file's source code.

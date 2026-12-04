@@ -7,7 +7,7 @@ from __future__ import annotations
 import os
 from os.path import relpath
 
-import pwndbg.aglib.arch
+import pwndbg
 
 PAGE_SIZE = 0x1000
 PAGE_MASK = ~(PAGE_SIZE - 1)
@@ -30,11 +30,11 @@ def round_up(address: int, align: int) -> int:
 
 
 def format_address(
-    vaddr: int, memsz: int, permstr: str, offset: int, objfile: str | None = None
+    vaddr: int, memsz: int, permstr: str, offset: int, ptrsize: int, objfile: str | None = None
 ) -> str:
     "Format the given address as a string."
 
-    width = 2 + 2 * pwndbg.aglib.arch.ptrsize
+    width = 2 + 2 * ptrsize
     if memsz > 0x100000000:
         return f"{vaddr:#{width}x} {vaddr + memsz:#{width}x} {permstr} {memsz:8x} {offset:6x} {objfile or ''}"
 
@@ -67,6 +67,13 @@ class Page:
     one page of memory.
     """
 
+    """
+    consts
+    """
+    R_OK = os.R_OK
+    W_OK = os.W_OK
+    X_OK = os.X_OK
+
     vaddr = 0  #: Starting virtual address
     memsz = 0  #: Size of the address space, in bytes
     flags = 0  #: Flags set by the ELF file, see PF_X, PF_R, PF_W
@@ -93,8 +100,11 @@ class Page:
         size: int,
         flags: int,
         offset: int,
+        arch_ptrsize: int,
         objfile: str = "",
         in_darwin_shared_cache: bool = False,
+        protection_key: int | None = None,
+        vm_flags: list[str] | None = None,
     ) -> None:
         self.vaddr = start
         self.memsz = size
@@ -102,6 +112,9 @@ class Page:
         self.offset = offset
         self.objfile = objfile
         self.in_darwin_shared_cache = in_darwin_shared_cache
+        self.arch_ptrsize = arch_ptrsize
+        self.protection_key = protection_key
+        self.vm_flags = vm_flags
 
         # if self.rwx:
         # self.flags = self.flags ^ 1
@@ -126,20 +139,36 @@ class Page:
         return self.objfile.startswith("[stack")
 
     @property
+    def is_heap(self) -> bool:
+        return self.objfile.startswith("[heap")
+
+    @property
     def is_memory_mapped_file(self) -> bool:
-        return len(self.objfile) != 0 and self.objfile[0] != "["
+        """Whether this mapping is backed by a file on disk.
+
+        Pseudo names like ``[vdso]`` and unlinked files (``/memfd:x (deleted)``) are not.
+
+        This only looks at the mapping name. It does not check that the file
+        exists or can be read (it may be on a remote target, or replaced since
+        it was mapped), so callers that open it still have to handle failure.
+        """
+        return self.objfile.startswith("/") and not self.objfile.endswith(" (deleted)")
 
     @property
     def read(self) -> bool:
-        return bool(self.flags & os.R_OK)
+        return bool(self.flags & self.R_OK)
 
     @property
     def write(self) -> bool:
-        return bool(self.flags & os.W_OK)
+        return bool(self.flags & self.W_OK)
 
     @property
     def execute(self) -> bool:
-        return bool(self.flags & os.X_OK)
+        return bool(self.flags & self.X_OK)
+
+    @property
+    def ro(self) -> bool:
+        return self.read and not (self.write or self.execute)
 
     @property
     def rw(self) -> bool:
@@ -162,9 +191,9 @@ class Page:
         flags = self.flags
         return "".join(
             [
-                "r" if flags & os.R_OK else "-",
-                "w" if flags & os.W_OK else "-",
-                "x" if flags & os.X_OK else "-",
+                "r" if flags & self.R_OK else "-",
+                "w" if flags & self.W_OK else "-",
+                "x" if flags & self.X_OK else "-",
                 "p",
             ]
         )
@@ -177,7 +206,9 @@ class Page:
         else:
             objfile = self.objfile
 
-        return format_address(self.vaddr, self.memsz, self.permstr, self.offset, objfile=objfile)
+        return format_address(
+            self.vaddr, self.memsz, self.permstr, self.offset, self.arch_ptrsize, objfile=objfile
+        )
 
     def __repr__(self) -> str:
         return f"{self.__class__.__name__}({self.__str__()!r})"

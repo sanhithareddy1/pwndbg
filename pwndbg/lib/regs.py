@@ -6,89 +6,104 @@ standardized interface to registers like "sp" and "pc".
 from __future__ import annotations
 
 import itertools
+from collections import OrderedDict
 from collections import defaultdict
+from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Dict
-from typing import Iterator
-from typing import List
-from typing import OrderedDict
-from typing import Set
-from typing import Tuple
-from typing import Union
+from typing import Protocol
+
+from typing_extensions import override
 
 import pwndbg.lib.disasm.helpers as bit_math
 from pwndbg.lib.arch import PWNDBG_SUPPORTED_ARCHITECTURES_TYPE
 
+# The printing logic for registers uses the Visitor Pattern
+# An implementation of RegisterContextProtocol is defined outside of this class
+# (this is a lib/ file, so it shouldn't directly be able to access the process)
+#
+# Instances of VisitableRegister will call the methods of RegisterContextProtocol to do their logic.
 
-class BitFlags:
-    # this is intentionally uninitialized -- arm uses the same self.flags structuture for different registers
-    # for example
-    #   - aarch64_cpsr_flags is used for "cpsr", "spsr_el1", "spsr_el2", "spsr_el3"
-    #   - aarch64_sctlr_flags is used for "sctlr", "sctlr_el2", "sctlr_el3"
-    regname: str
-    flags: OrderedDict[str, Union[int, Tuple[int, int]]]
+
+class RegisterContextProtocol(Protocol):
+    def flag_register_pretty_print(self, reg: str, bit_flags: BitFlags) -> str | None: ...
+
+    def addressing_register_pretty_print(self, reg: str, is_virtual: bool) -> str | None: ...
+
+    def segment_registers_pretty_print(self, regs: list[str]) -> str | None: ...
+
+    def vector_register_pretty_print(self, reg: str) -> str | None: ...
+
+
+# Represents a register or a set of registers that can be printed in the context register view
+class VisitableRegister(Protocol):
+    def pretty_print(self, rc: RegisterContextProtocol, reg: str) -> str | None: ...
+
+
+class BitFlags(VisitableRegister):
+    flags: OrderedDict[str, int | tuple[int, int]]
     value: int
 
-    def __init__(self, flags: List[Tuple[str, Union[int, Tuple[int, int]]]] = [], value=None):
-        self.regname = ""
-        self.flags = {}
+    def __init__(self, flags: list[tuple[str, int | tuple[int, int]]] = None):
+        if flags is None:
+            flags = []
+        self.flags = OrderedDict()
         for name, bits in flags:
             self.flags[name] = bits
-        self.value = value
+        self.value = 0
 
-    def __getattr__(self, name):
-        if name in {"regname"}:
-            return self.__dict__[name]
+    def __getattr__(self, name: str):
         return getattr(self.flags, name)
 
-    def __getitem__(self, key):
+    def __getitem__(self, key: str) -> int:
         r = self.flags[key]
         if isinstance(r, int):
             return (self.value >> r) & 1
         s, e = r
         return ((~((1 << s) - 1) & ((1 << (e + 1)) - 1)) & self.value) >> s
 
-    def __setitem__(self, key, value):
+    def __setitem__(self, key: str, value: int) -> None:
         self.flags[key] = value
 
-    def __delitem__(self, key):
+    def __delitem__(self, key: str) -> None:
         del self.flags[key]
 
     def __iter__(self):
         return iter(self.flags)
 
-    def __len__(self):
+    def __len__(self) -> int:
         return len(self.flags)
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return f"BitFlags({self.flags})"
 
-    def update(self, regname: str):
-        self.regname = regname
-
-    def context(self, rc):
-        return rc.flag_register_context(self.regname, self)
+    @override
+    def pretty_print(self, rc: RegisterContextProtocol, reg: str) -> str | None:
+        return rc.flag_register_pretty_print(reg, self)
 
 
-class AddressingRegister:
+class AddressingRegister(VisitableRegister):
     """
     Represents a register that is used to store an address, e.g. cr3, gsbase, fsbase
     """
 
-    reg: str
-    value: int
     is_virtual: bool
 
-    def __init__(self, reg: str, is_virtual: bool):
-        self.reg = reg
-        self.value = 0
+    def __init__(self, is_virtual: bool):
         self.is_virtual = is_virtual
 
-    def update(self, regname: str):
-        pass
+    @override
+    def pretty_print(self, rc: RegisterContextProtocol, reg: str) -> str | None:
+        return rc.addressing_register_pretty_print(reg, self.is_virtual)
 
-    def context(self, rc):
-        return rc.addressing_register_context(self.reg, self.is_virtual)
+
+class VectorRegister(VisitableRegister):
+    """
+    Pretty printer for SIMD registers, like `xmm0` on x86 or `v0` on Arm64
+    """
+
+    @override
+    def pretty_print(self, rc: RegisterContextProtocol, reg: str) -> str | None:
+        return rc.vector_register_pretty_print(reg)
 
 
 class SegmentRegisters:
@@ -96,13 +111,13 @@ class SegmentRegisters:
     Represents the x86 segment register set
     """
 
-    regs: List[str]
+    regs: list[str]
 
-    def __init__(self, regs: List[str]):
+    def __init__(self, regs: list[str]):
         self.regs = regs
 
-    def context(self, rc):
-        return rc.segment_registers_context(self.regs)
+    def pretty_print(self, rc: RegisterContextProtocol) -> str | None:
+        return rc.segment_registers_pretty_print(self.regs)
 
 
 class KernelRegisterSet:
@@ -115,17 +130,21 @@ class KernelRegisterSet:
     segments: SegmentRegisters
 
     # Control registers (cr0, cr3, cr4)
-    controls: Dict[str, BitFlags | AddressingRegister]
+    controls: dict[str, BitFlags | AddressingRegister]
 
     # Model specific registers
-    msrs: Dict[str, BitFlags | AddressingRegister]
+    msrs: dict[str, BitFlags | AddressingRegister]
 
     def __init__(
         self,
-        segments: SegmentRegisters | None,
-        controls: Dict[str, BitFlags | AddressingRegister] = {},
-        msrs: Dict[str, BitFlags | AddressingRegister] = {},
+        segments: SegmentRegisters,
+        controls: dict[str, BitFlags | AddressingRegister] = None,
+        msrs: dict[str, BitFlags | AddressingRegister] = None,
     ):
+        if msrs is None:
+            msrs = {}
+        if controls is None:
+            controls = {}
         self.segments = segments
         self.controls = controls
         self.msrs = msrs
@@ -151,65 +170,97 @@ class Reg:
     zero_extend_writes: bool = False
     """Upon writing a value to this subregister, are the higher bits of the full register zeroed out?"""
     subregisters: tuple[Reg, ...] = ()
+    """Example: RAX register has subregisters EAX, AX, AH, and AL"""
+    mask: int | None = None
+    """Bitmask for register. None if the register size is arch.ptrsize"""
+
+    def __post_init__(self) -> None:
+        if self.size:
+            self.mask = (1 << (self.size * 8)) - 1
 
 
 class RegisterSet:
-    #: Program counter register
     pc: str
+    """Program counter register"""
 
-    #: Stack pointer register
     stack: str
+    """Stack pointer register"""
 
-    #: Frame pointer register
     frame: str | None = None
+    """Frame pointer register"""
 
-    #: Return address register
-    retaddr: Tuple[str, ...]
+    retaddr: tuple[str, ...]
+    """Return address register"""
 
-    #: Flags register (eflags, cpsr)
-    flags: Dict[str, BitFlags]
+    flags: dict[str, BitFlags]
+    """Maps name of flag register (eflags, cpsr) to a structure detailing what the bits mean"""
 
-    #: List of native-size general-purpose registers
-    gpr: Tuple[str, ...]
+    gpr: tuple[str, ...]
+    """List of native-size general-purpose registers"""
 
-    #: List of miscellaneous, valid registers
-    misc: Tuple[str, ...]
+    misc: tuple[str, ...]
+    """List of miscellaneous, valid registers"""
 
-    #: Register-based arguments for most common ABI
-    args: Tuple[str, ...]
+    args: tuple[str, ...]
+    """Register-based arguments for most common ABI"""
 
-    #: Return value register
     retval: str | None
+    """Return value register"""
 
-    #: Common registers which should be displayed in the register context
-    common: List[str] = []
+    common: list[str]
+    """Common registers which should be displayed in the register context"""
 
-    #: Extra registers for kernel debugging
     kernel: KernelRegisterSet | None
+    """Extra registers for kernel debugging"""
 
-    #: All valid registers
-    all: Set[str]
+    all: set[str]
+    """All valid registers"""
 
-    #: Reg objects containing information on each register
-    reg_definitions: Dict[str, Reg]
+    reg_definitions: dict[str, Reg]
+    """Map of register name to Reg objects containing information on the register"""
 
-    #: Map of register name to the full register it resides in. Example mapping: "eax" -> Reg("rax")
-    full_register_lookup: Dict[str, Reg]
+    full_register_lookup: dict[str, Reg]
+    """
+    Map of register name to the full register it resides in.
+    Example mapping: "eax" -> Reg("rax")
+
+    A full size register maps to itself.
+    """
+
+    special_aliases: dict[str, str]
+    """
+    Contains two values:
+    - "sp" -> stack pointer register name
+    - "pc" -> instruction pointer register name
+    """
+
+    vector: tuple[str, ...]
+    """SIMD registers"""
+
+    pretty_printers: dict[str, VisitableRegister]
+    """
+    Map register name to a VisibleRegister (which implements pretty printing logic)
+    """
 
     def __init__(
         self,
         pc: Reg = Reg("pc"),
         stack: Reg = Reg("sp"),
         frame: Reg | None = None,
-        retaddr: Tuple[Reg, ...] = (),
-        flags: Dict[str, BitFlags] = {},
-        extra_flags: Dict[str, BitFlags] = {},
-        gpr: Tuple[Reg, ...] = (),
-        misc: Tuple[str, ...] = (),
-        args: Tuple[str, ...] = (),
+        retaddr: tuple[Reg, ...] = (),
+        flags: dict[str, BitFlags] | None = None,
+        extra_flags: dict[str, BitFlags] | None = None,
+        gpr: tuple[Reg, ...] = (),
+        misc: tuple[str, ...] = (),
+        args: tuple[str, ...] = (),
         kernel: KernelRegisterSet | None = None,
         retval: str | None = None,
+        vector: tuple[Reg, ...] = (),
     ) -> None:
+        if extra_flags is None:
+            extra_flags = {}
+        if flags is None:
+            flags = {}
         self.pc = pc.name
         self.stack = stack.name
         self.frame = frame.name if frame else None
@@ -221,8 +272,11 @@ class RegisterSet:
         self.args = args
         self.retval = retval
         self.kernel = kernel
+        self.vector = tuple(
+            r.name for reg in vector for r in itertools.chain((reg,), reg.subregisters)
+        )
 
-        all_subregisters: List[str] = []
+        all_subregisters: list[str] = []
 
         self.reg_definitions = {}
         self.full_register_lookup = {}
@@ -256,7 +310,10 @@ class RegisterSet:
         # we must write the flags register after PC, and the stack pointer after the flags register.
         # Otherwise, the values will be clobbered
         # https://github.com/pwndbg/pwndbg/pull/2337
-        self.emulated_regs_order: List[UnicornRegisterWrite] = []
+        self.emulated_regs_order: list[UnicornRegisterWrite] = []
+
+        # Avoid duplicates
+        seen_emulated_register: set[str] = set()
 
         for regname in itertools.chain(
             (self.pc,),
@@ -266,9 +323,10 @@ class RegisterSet:
             self.misc,
             self.gpr,
         ):
-            if regname and regname not in self.emulated_regs_order:
-                emu_reg = UnicornRegisterWrite(regname, True if regname in flags else False)
+            if regname and regname not in seen_emulated_register:
+                emu_reg = UnicornRegisterWrite(regname, regname in flags)
                 self.emulated_regs_order.append(emu_reg)
+                seen_emulated_register.add(regname)
 
         self.all = (
             set(self.misc)
@@ -280,6 +338,37 @@ class RegisterSet:
         )
         self.all -= {None}
         self.all |= {"pc", "sp"}
+
+        self.special_aliases = {}
+        self.special_aliases["sp"] = self.stack
+        self.special_aliases["pc"] = self.pc
+
+        # Register pretty printers for direct lookup
+        self.pretty_printers = {}
+
+        for flag_name, bitflags in self.flags.items():
+            self.pretty_printers[flag_name] = bitflags
+
+        for flag_name, bitflags in self.extra_flags.items():
+            self.pretty_printers[flag_name] = bitflags
+
+        if self.kernel is not None:
+            for reg_name, printer in self.kernel.controls.items():
+                self.pretty_printers[reg_name] = printer
+
+            for reg_name, printer in self.kernel.msrs.items():
+                self.pretty_printers[reg_name] = printer
+
+        vector_printer = VectorRegister()
+        for reg_name in self.vector:
+            self.pretty_printers[reg_name] = vector_printer
+
+    def resolve_aliases(self, reg: str) -> str:
+        """
+        Convert "sp" and "pc" to the real architectural registers.
+        For all others, returns `reg`
+        """
+        return self.special_aliases.get(reg.lower(), reg)
 
     def __contains__(self, reg: str) -> bool:
         return reg in self.all
@@ -343,7 +432,7 @@ class PseudoEmulatedRegisterFile:
         # Definition of the register we are writing
         write_reg_def = self.register_set.reg_definitions.get(reg)
         if write_reg_def is None:
-            return None
+            return
 
         register_bit_offset = write_reg_def.offset * 8
         written_register_size = (
@@ -424,7 +513,7 @@ class PseudoEmulatedRegisterFile:
         # Definition of the register we are invalidating
         written_reg_def = self.register_set.reg_definitions.get(reg)
         if written_reg_def is None:
-            return None
+            return
 
         register_bit_offset = written_reg_def.offset * 8
         written_register_size = (
@@ -446,7 +535,7 @@ class PseudoEmulatedRegisterFile:
 
         self.masks[full_reg_def.name] = ~new_mask & self.masks[full_reg_def.name]
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return str(
             {
                 "masks": {x: hex(y) for x, y in self.masks.items()},
@@ -498,8 +587,8 @@ aarch64_sctlr_flags = BitFlags(
         ("EPAN", 57),
         ("ATA0", 43),
         ("ATA0", 42),
-        ("TCF", (40, 2)),
-        ("TCF0", (38, 2)),
+        ("TCF", (40, 41)),
+        ("TCF0", (38, 39)),
         ("ITFSB", 37),
         ("BT1", 36),
         ("BT0", 35),
@@ -553,9 +642,17 @@ aarch64_scr_flags = BitFlags(
 
 aarch64_mmfr_flags = BitFlags([("VARange", (16, 19))])
 
+arm32_sctrl_el1_flags = BitFlags(
+    [
+        ("B", 7),
+        ("EE", 25),
+    ]
+)
+
 arm = RegisterSet(
     retaddr=(Reg("lr", 4),),
     flags={"cpsr": arm_cpsr_flags},
+    extra_flags={"sctlr": arm32_sctrl_el1_flags, "sctlr_el1": arm32_sctrl_el1_flags},
     gpr=(
         Reg("r0", 4),
         Reg("r1", 4),
@@ -615,7 +712,7 @@ aarch64 = RegisterSet(
         "ttbr0_el1": BitFlags(),
         "ttbr1_el1": BitFlags(),
     },
-    frame=Reg("fp", 8, subregisters=(Reg("w29", 4, zero_extend_writes=True),)),  # x29
+    frame=Reg("x29", 8, subregisters=(Reg("w29", 4, zero_extend_writes=True),)),  # x29
     gpr=(
         Reg("x0", 8, subregisters=(Reg("w0", 4, zero_extend_writes=True),)),
         Reg("x1", 8, subregisters=(Reg("w1", 4, zero_extend_writes=True),)),
@@ -664,6 +761,7 @@ x86flags = {
             ("IF", 9),
             ("DF", 10),
             ("OF", 11),
+            ("IOPL", (12, 13)),
             ("AC", 18),
         ]
     )
@@ -674,7 +772,7 @@ amd64_kernel = KernelRegisterSet(
     controls={
         # only displays the security related bits, otherwise it can be too clustered
         "cr0": BitFlags([("PE", 0), ("WP", 16), ("PG", 31)]),
-        "cr3": AddressingRegister("cr3", False),
+        "cr3": AddressingRegister(False),
         "cr4": BitFlags(
             [
                 ("UMIP", 11),
@@ -689,8 +787,8 @@ amd64_kernel = KernelRegisterSet(
     },
     msrs={
         "efer": BitFlags([("NXE", 11)]),
-        "gs_base": AddressingRegister("gs_base", True),
-        "fs_base": AddressingRegister("fs_base", True),
+        "gs_base": AddressingRegister(True),
+        "fs_base": AddressingRegister(True),
     },
 )
 
@@ -853,6 +951,7 @@ amd64 = RegisterSet(
     kernel=amd64_kernel,
     args=("rdi", "rsi", "rdx", "rcx", "r8", "r9"),
     retval="rax",
+    vector=tuple(Reg(f"ymm{i}", 32, subregisters=(Reg(f"xmm{i}", 16),)) for i in range(16)),
 )
 
 i386 = RegisterSet(
@@ -904,6 +1003,7 @@ i386 = RegisterSet(
         "ip",
     ),
     retval="eax",
+    vector=tuple(Reg(f"ymm{i}", 32, subregisters=(Reg(f"xmm{i}", 16),)) for i in range(8)),
 )
 
 
@@ -1224,7 +1324,82 @@ s390x = RegisterSet(
     retval="r2",
 )
 
-reg_sets: Dict[PWNDBG_SUPPORTED_ARCHITECTURES_TYPE, RegisterSet] = {
+hexagon = RegisterSet(
+    stack=Reg("sp"),
+    frame=Reg("fp"),
+    retaddr=(Reg("lr"),),
+    gpr=(
+        Reg("r0"),
+        Reg("r1"),
+        Reg("r2"),
+        Reg("r3"),
+        Reg("r4"),
+        Reg("r5"),
+        Reg("r6"),
+        Reg("r7"),
+        Reg("r8"),
+        Reg("r9"),
+        Reg("r10"),
+        Reg("r11"),
+        Reg("r12"),
+        Reg("r13"),
+        Reg("r14"),
+        Reg("r15"),
+        Reg("r16"),
+        Reg("r17"),
+        Reg("r18"),
+        Reg("r19"),
+        Reg("r20"),
+        Reg("r21"),
+        Reg("r22"),
+        Reg("r23"),
+        Reg("r24"),
+        Reg("r25"),
+        Reg("r26"),
+        Reg("r27"),
+        Reg("r28"),
+        Reg("r29"),
+        Reg("r30"),
+        Reg("r31"),
+    ),
+)
+
+m68k_flags_registers = BitFlags(
+    [
+        ("C", 0),
+        ("V", 1),
+        ("Z", 2),
+        ("N", 3),
+    ]
+)
+
+m68k = RegisterSet(
+    pc=Reg("pc"),
+    stack=Reg("sp"),  # alias for a7
+    frame=Reg("fp"),
+    flags={"ps": m68k_flags_registers},
+    gpr=(
+        Reg("d0"),
+        Reg("d1"),
+        Reg("d2"),
+        Reg("d3"),
+        Reg("d4"),
+        Reg("d5"),
+        Reg("d6"),
+        Reg("d7"),
+        Reg("a0"),
+        Reg("a1"),
+        Reg("a2"),
+        Reg("a3"),
+        Reg("a4"),
+        Reg("a5"),
+        # Reg("a6"), fp register
+    ),
+)
+default_reg_set = RegisterSet(pc=Reg("pc"), stack=Reg("sp"))
+
+
+all_reg_sets: dict[PWNDBG_SUPPORTED_ARCHITECTURES_TYPE, RegisterSet] = {
     "i386": i386,
     "i8086": i386,
     "x86-64": amd64,
@@ -1238,4 +1413,6 @@ reg_sets: Dict[PWNDBG_SUPPORTED_ARCHITECTURES_TYPE, RegisterSet] = {
     "powerpc": powerpc,
     "loongarch64": loongarch64,
     "s390x": s390x,
+    "hexagon": hexagon,
+    "m68k": m68k,
 }

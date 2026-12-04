@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import functools
 import multiprocessing
 import os
 import re
@@ -10,19 +11,32 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from enum import Enum
 from pathlib import Path
 
-from pwndbg.lib.zig import get_zig_executable
+from pwndbg.lib.compiler.zig import _get_executable
 
 from .host import TestHost
 from .host import TestResult
 from .host import TestStatus
 
 
-def main():
+def main() -> None:
     args = parse_args()
+
+    local_pwndbg_root = (Path(os.path.dirname(__file__)) / "../").resolve()
+    print(f"[*] Local Pwndbg root: {local_pwndbg_root}")
+
+    if args.clean:
+        # Run `make clean` for all our binaries.
+        binaries_path: Path = local_pwndbg_root / "tests/binaries/host"
+        qemu_binaries_path: Path = local_pwndbg_root / "tests/binaries/qemu_user"
+        clean_binaries(local_pwndbg_root, binaries_path)
+        clean_binaries(local_pwndbg_root, qemu_binaries_path)
+        sys.exit(0)
+
     coverage_out = None
     if args.cov:
         print("Will run codecov")
@@ -30,9 +44,6 @@ def main():
     if args.pdb:
         print("Will run tests in serial and with Python debugger")
         args.serial = True
-
-    local_pwndbg_root = (Path(os.path.dirname(__file__)) / "../").resolve()
-    print(f"[*] Local Pwndbg root: {local_pwndbg_root}")
 
     # Build the binaries for the test group.
     #
@@ -48,19 +59,12 @@ def main():
         )
         sys.exit(1)
 
-    force_serial = False
+    assert args.driver in (Driver.GDB, Driver.LLDB)
     match args.driver:
         case Driver.GDB:
             host = get_gdb_host(args, local_pwndbg_root)
         case Driver.LLDB:
             host = get_lldb_host(args, local_pwndbg_root)
-
-            # LLDB does not properly support having its tests run in parallel,
-            # so we forcibly disable it, for now.
-            print(
-                "WARNING: LLDB tests always run in series, even when parallel execution is requested."
-            )
-            force_serial = True
 
     # Handle the case in which the user only wants the collection to run.
     if args.collect_only:
@@ -73,7 +77,7 @@ def main():
         host,
         args.test_name_filter,
         args.pdb,
-        force_serial or args.serial,
+        args.serial,
         args.verbose,
         coverage_out,
     )
@@ -86,7 +90,7 @@ def run_tests_and_print_stats(
     serial: bool,
     verbose: bool,
     coverage_out: Path | None,
-):
+) -> None:
     """
     Runs all the tests made available by a given test host.
     """
@@ -111,23 +115,32 @@ def run_tests_and_print_stats(
             stats.handle_test_result(test, result, verbose)
     else:
         print("\nRunning tests in parallel")
-        with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count()) as executor:
+
+        interrupted = False
+        lock = threading.Lock()
+
+        def on_done(test: str, future: concurrent.futures.Future[TestResult]) -> None:
+            with lock:
+                if not interrupted:
+                    stats.handle_test_result(test, future.result(), verbose)
+
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count())
+        try:
             for test in tests_list:
                 executor.submit(host.run, test, coverage_out, pdb).add_done_callback(
-                    # `test=test` forces the variable to bind early. This will
-                    # change the type of the lambda, however, so we have to
-                    # assure MyPy we know what we're doing.
-                    lambda future, test=test: stats.handle_test_result(  # type: ignore[misc]
-                        test, future.result(), verbose
-                    )
+                    functools.partial(on_done, test)
                 )
-
-        # Return SIGINT to the default behavior.
-        signal.signal(signal.SIGINT, signal.SIG_DFL)
+            executor.shutdown(wait=True)
+        except KeyboardInterrupt:
+            # the Ctrl-C already killed the running tests, just need to make sure
+            # future ones are canceled
+            interrupted = True
+            executor.shutdown(wait=False, cancel_futures=True)
+            raise
 
     end = time.monotonic_ns()
     duration = end - start
-    print("")
+    print()
     print("*********************************")
     print("********* TESTS SUMMARY *********")
     print("*********************************")
@@ -218,7 +231,7 @@ class Group(Enum):
     DBG = "dbg"
     CROSS_ARCH_USER = "cross-arch-user"
 
-    def __str__(self):
+    def __str__(self) -> str:
         return self._value_
 
     def library(self) -> Path:
@@ -255,7 +268,7 @@ class Driver(Enum):
     GDB = "gdb"
     LLDB = "lldb"
 
-    def __str__(self):
+    def __str__(self) -> str:
         return self._value_
 
     def can_run(self, grp: Group) -> bool:
@@ -286,15 +299,24 @@ class Driver(Enum):
         raise AssertionError(f"unaccounted for combination of driver '{self}' and group '{grp}'")
 
 
-def parse_args():
+def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run tests.")
-    parser.add_argument("-g", "--group", choices=list(Group), type=Group, required=True)
+    # https://stackoverflow.com/questions/25626109/python-argparse-conditionally-required-arguments
+    has_clean = "--clean" in sys.argv
+    parser.add_argument(
+        "-g",
+        "--group",
+        choices=list(Group),
+        type=Group,
+        # We mustn't require it if --clean was passed.
+        required=not has_clean,
+    )
     parser.add_argument(
         "-d",
         "--driver",
         choices=list(Driver),
         type=Driver,
-        required=True,
+        required=not has_clean,
     )
     parser.add_argument(
         "-p",
@@ -325,10 +347,16 @@ def parse_args():
     parser.add_argument(
         "test_name_filter", nargs="?", help="run only tests that match the regex", default=".*"
     )
+    parser.add_argument(
+        "--clean",
+        action="store_true",
+        default=False,
+        help="clean (delete) all the test binaries",
+    )
     return parser.parse_args()
 
 
-def make_all(path: Path, jobs: int = multiprocessing.cpu_count()):
+def make_all(path: Path, jobs: int = multiprocessing.cpu_count()) -> None:
     """
     Build the binaries for a given test group.
     """
@@ -337,7 +365,7 @@ def make_all(path: Path, jobs: int = multiprocessing.cpu_count()):
 
     print(f"[+] make -C {path} -j{jobs} all")
     try:
-        zig_executable = get_zig_executable()
+        zig_executable = _get_executable()
         subprocess.check_call(
             [
                 "make",
@@ -351,15 +379,32 @@ def make_all(path: Path, jobs: int = multiprocessing.cpu_count()):
         sys.exit(1)
 
 
-class TestStats:
-    def __init__(self):
-        self.total_duration = 0
-        self.fail_tests = 0
-        self.pass_tests = 0
-        self.skip_tests = 0
-        self.fail_tests_names = []
+def clean_binaries(pwndbg_root: Path, makefile_folder: Path) -> None:
+    print(f"[+] make -C {makefile_folder} clean")
+    try:
+        subprocess.check_call(
+            [
+                "make",
+                "-C",
+                f"{makefile_folder}",
+                "clean",
+            ],
+            cwd=str(pwndbg_root),
+        )
+    except subprocess.CalledProcessError:
+        print("Clean failed.")
+        sys.exit(1)
 
-    def handle_test_result(self, case: str, test_result: TestResult, verbose: bool):
+
+class TestStats:
+    def __init__(self) -> None:
+        self.total_duration: int = 0
+        self.fail_tests: int = 0
+        self.pass_tests: int = 0
+        self.skip_tests: int = 0
+        self.fail_tests_names: list[str] = []
+
+    def handle_test_result(self, case: str, test_result: TestResult, verbose: bool) -> None:
         match test_result.status:
             case TestStatus.FAILED:
                 self.fail_tests += 1
@@ -371,22 +416,25 @@ class TestStats:
                 self.pass_tests += 1
             case TestStatus.SKIPPED:
                 self.skip_tests += 1
-                # skip_reason = " " + (
-                #    process.stdout.split(test_status)[1].split("\n\n\x1b[33m")[0].replace("\n", "")
-                # )
 
         self.total_duration += test_result.duration_ns
 
         print(
-            f"{case:<100} {test_result.status} {test_result.duration_ns / 1000000000:.2f}s {test_result.context if test_result.context else ''}"
+            f"{case:<100} {test_result.status} {test_result.duration_ns / 1000000000:.2f}s {test_result.context or ''}"
         )
 
         # Only show the output of failed tests unless the verbose flag was used
         if verbose or test_result.status == TestStatus.FAILED:
-            print("")
+            print()
             print(test_result.stderr)
             print(test_result.stdout)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        # kill python if a second Ctrl-C is pressed while we are winding down
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        print("\nInterrupted")
+        sys.exit(130)  # this waits for parallel tests to exit by default

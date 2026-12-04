@@ -1,15 +1,13 @@
 from __future__ import annotations
 
 import pwndbg
-import pwndbg.aglib.kernel.symbol
+import pwndbg.aglib.kernel
+import pwndbg.aglib.kernel.typing
 import pwndbg.aglib.memory
-import pwndbg.aglib.symbol
-import pwndbg.aglib.typeinfo
-import pwndbg.color.message as M
 
 
-def get_struct_bpf_prog():
-    result = f"#define KVERSION {pwndbg.aglib.kernel.symbol.kversion_cint()}\n"
+def get_struct_bpf_prog() -> str:
+    result = f"#define KVERSION {pwndbg.aglib.kernel.kversion_cint()}\n"
     result += """
     /* the enum types (probably) have been added to the kernel in decending order */
     enum bpf_prog_type {
@@ -110,6 +108,16 @@ def get_struct_bpf_prog():
         __MAX_BPF_ATTACH_TYPE
     };
     #define BPF_TAG_SIZE 8 // true for v5.0 - 6.17
+    struct sock_filter {	/* Filter block */
+        u16	code;   /* Actual filter code */
+        u8	jt;	/* Jump true */
+        u8	jf;	/* Jump false */
+        u32	k;      /* Generic multiuse field */
+    };
+    struct sock_fprog_kern {
+        u16			len;
+        struct sock_filter	*filter;
+    };
     struct bpf_prog {
         u16			pages;		/* Number of allocated pages */
         u16			fields;     /* bit fields */
@@ -124,7 +132,7 @@ def get_struct_bpf_prog():
         unsigned int		(*bpf_func)(void *ctx, void *insn);
 #endif
         void	*aux;		/* Auxiliary fields */
-        void	*orig_prog;	/* Original BPF program */
+        struct sock_fprog_kern *orig_prog;	/* Original BPF program */
 #if KVERSION < KERNEL_VERSION(5, 12, 0)
         unsigned int		(*bpf_func)(void *ctx, void *insn);
 #endif
@@ -134,9 +142,9 @@ def get_struct_bpf_prog():
     return result
 
 
-def get_struct_bpf_map():
+def get_struct_bpf_map() -> str:
     result = ""
-    if "CONFIG_SECURITY" in pwndbg.aglib.kernel.kconfig():
+    if "CONFIG_SECURITY" in pwndbg.aglib.kernel.kconfig_mod.kconfig():
         result += "#define CONFIG_SECURITY\n"
     result += """
     enum bpf_map_type {
@@ -198,10 +206,8 @@ def get_struct_bpf_map():
     return result
 
 
-def get_bpf_struct_offsets(prog_idr, map_idr) -> int:
+def get_bpf_struct_offsets(prog_idr: int, map_idr: int) -> int | None:
     xarray_pad_sz = None
-    map_idr = int(map_idr)
-    prog_idr = int(prog_idr)
     ptrsize = pwndbg.aglib.arch.ptrsize
     max_idr_sz = abs(map_idr - prog_idr)
     xa_node = None
@@ -218,21 +224,17 @@ def get_bpf_struct_offsets(prog_idr, map_idr) -> int:
     return xarray_pad_sz
 
 
-def load_bpf_typeinfo():
-    if pwndbg.aglib.typeinfo.lookup_types("struct bpf_map") is not None:
-        return
-    if pwndbg.aglib.kernel.symbol.kversion_cint() is None:
-        return
-    prog_idr = pwndbg.aglib.kernel.prog_idr()
-    map_idr = pwndbg.aglib.kernel.map_idr()
+@pwndbg.aglib.kernel.typing.typeinfo_recovery("struct bpf_map", requires_kversion=True)
+def recover_bpf_typeinfo() -> str:
+    prog_idr = pwndbg.aglib.kernel.symbol.prog_idr
+    map_idr = pwndbg.aglib.kernel.symbol.map_idr
     if not prog_idr or not map_idr:
-        print(M.warn("cannot find either prog_idr or map_idr"))
-        return
-    xarray_pad_sz = get_bpf_struct_offsets(prog_idr, map_idr)
-    if not xarray_pad_sz:
-        print(M.warn("cannot find xa_head -- might be uninitialized (add a bpf prog/map first!)"))
-        return
-    result = pwndbg.aglib.kernel.symbol.COMMON_TYPES
+        raise AssertionError("cannot find either prog_idr or map_idr")
+    xarray_pad_sz = get_bpf_struct_offsets(int(prog_idr), int(map_idr))
+    assert xarray_pad_sz, (
+        "cannot find xa_head -- might be uninitialized (add a bpf prog/map first!)"
+    )
+    result = pwndbg.aglib.kernel.typing.COMMON_TYPES
     result += f"""
     struct xarray {{
         char _xarray_pad[{xarray_pad_sz}];
@@ -262,5 +264,4 @@ def load_bpf_typeinfo():
     """
     result += get_struct_bpf_prog()
     result += get_struct_bpf_map()
-    header_file_path = pwndbg.commands.cymbol.create_temp_header_file(result)
-    pwndbg.commands.cymbol.add_structure_from_header(header_file_path, "bpf_structs", True)
+    return result

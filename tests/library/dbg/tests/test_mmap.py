@@ -4,7 +4,7 @@ from ....host import Controller
 from . import get_binary
 from . import pwndbg_test
 
-USE_FDS_BINARY = get_binary("use-fds.out")
+USE_FDS_BINARY = get_binary("use-fds.native.out")
 
 
 @pwndbg_test
@@ -12,7 +12,7 @@ async def test_mmap_executes_properly(ctrl: Controller) -> None:
     """
     Tests the mmap command
     """
-    import pwndbg.aglib.arch
+    import pwndbg.aglib
     import pwndbg.aglib.memory
     import pwndbg.aglib.vmmap
     import pwndbg.lib.memory
@@ -43,7 +43,7 @@ async def test_mmap_executes_properly(ctrl: Controller) -> None:
 
     # Check basic private+anonymous page mmap.
     output = await ctrl.execute_and_capture(f"mmap 0x0 {page_size}")
-    assert output.startswith("mmap syscall returned ")
+    assert "mmap syscall returned " in output
     ptr = int(output.split(" returned ")[1].rstrip(), 16)
     assert not is_mmap_error(ptr)
     assert has_correct_perms(ptr, "rwx")
@@ -58,20 +58,20 @@ async def test_mmap_executes_properly(ctrl: Controller) -> None:
     output = await ctrl.execute_and_capture(
         f"mmap {base_addr:#x} {page_size} 7 MAP_FIXED|MAP_ANONYMOUS|MAP_PRIVATE"
     )
-    assert output.startswith("mmap syscall returned ")
+    assert "mmap syscall returned " in output
     ptr = int(output.split(" returned ")[1].rstrip(), 16)
     assert not is_mmap_error(ptr)
     assert has_correct_perms(ptr, "rwx")
     assert ptr == base_addr
 
     # Continue the program until just before close(2) is called.
-    await ctrl.execute("b use-fds.c:16")
+    await ctrl.execute("b use-fds.native.c:16")
     await ctrl.cont()
 
     # Retrieve the file descriptor number and map it to memory.
     fd_num = int(pwndbg.dbg.selected_frame().evaluate_expression("fd"))
     output = await ctrl.execute_and_capture(f"mmap 0x0 16 PROT_READ MAP_PRIVATE {fd_num} 0")
-    assert output.startswith("mmap syscall returned ")
+    assert "mmap syscall returned " in output
     ptr = int(output.split(" returned ")[1].rstrip(), 16)
     assert not is_mmap_error(ptr)
     assert has_correct_perms(ptr, "r")

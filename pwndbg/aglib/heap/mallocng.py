@@ -6,20 +6,18 @@ https://elixir.bootlin.com/musl/v1.2.5/source/src/malloc/mallocng
 from __future__ import annotations
 
 from enum import Enum
-from typing import Dict
-from typing import List
-from typing import Optional
-from typing import Tuple
-
-from typing_extensions import override
 
 import pwndbg
-import pwndbg.aglib.arch
-import pwndbg.aglib.heap.heap
-import pwndbg.aglib.memory as memory
+import pwndbg.aglib
+import pwndbg.aglib.auxv
+import pwndbg.aglib.search
 import pwndbg.aglib.stack
+import pwndbg.aglib.symbol
 import pwndbg.aglib.typeinfo
-import pwndbg.color.message as message
+import pwndbg.aglib.vmmap
+import pwndbg.dbg_mod
+from pwndbg.aglib import memory
+from pwndbg.color import message
 
 # https://elixir.bootlin.com/musl/v1.2.5/source/src/malloc/mallocng/meta.h#L14
 # Slot granularity.
@@ -30,7 +28,7 @@ IB: int = 4
 # https://elixir.bootlin.com/musl/v1.2.5/source/src/malloc/mallocng/malloc.c#L12
 # Describes the possible sizes a slot can be. These are `/ UNIT`.
 # fmt: off
-size_classes: List[int] = [
+size_classes: list[int] = [
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 18, 20,
     25, 31, 36, 42, 50, 63, 72, 84, 102, 127, 146,
     170, 204, 255, 292, 340, 409, 511, 584, 682, 818,
@@ -82,7 +80,7 @@ class Group:
         inaccessible memory exceptions here and not worry about it later.
 
         Raises:
-            pwndbg.dbg_mod.Error: When reading memory fails.
+            pwndbg.dbg_mod.DebuggerError: When reading memory fails.
         """
         data = memory.read(self.addr, pwndbg.aglib.arch.ptrsize + 1)
         self._meta = Meta(pwndbg.aglib.arch.unpack(data[: pwndbg.aglib.arch.ptrsize]))
@@ -92,7 +90,7 @@ class Group:
     def meta(self) -> Meta:
         """
         Raises:
-            pwndbg.dbg_mod.Error: When reading memory fails.
+            pwndbg.dbg_mod.DebuggerError: When reading memory fails.
         """
         if self._meta is None:
             self._meta = Meta(memory.read_pointer_width(self.addr))
@@ -103,7 +101,7 @@ class Group:
     def active_idx(self) -> int:
         """
         Raises:
-            pwndbg.dbg_mod.Error: When reading memory fails.
+            pwndbg.dbg_mod.DebuggerError: When reading memory fails.
         """
         if self._active_idx is None:
             self._active_idx = memory.u8(self.addr + pwndbg.aglib.arch.ptrsize) & 0b11111
@@ -120,7 +118,7 @@ class Group:
         The size of this group, in bytes.
 
         Raises:
-            pwndbg.dbg_mod.Error: When reading meta fails.
+            pwndbg.dbg_mod.DebuggerError: When reading meta fails.
         """
         # https://elixir.bootlin.com/musl/v1.2.5/source/src/malloc/mallocng/malloc.c#L234
         return self.meta.stride * self.meta.cnt + UNIT
@@ -153,30 +151,30 @@ class Slot:
         self.p: int = p
 
         # == The p header fields.
-        self._offset: int = None
+        self._offset: int | None = None
         # p[-3]. Stores lot's of different kinds of
         # information.
-        self._pn3: int = None
-        self._idx: int = None
-        self._reserved_hd: int = None
-        self._big_offset_check: int = None
+        self._pn3: int | None = None
+        self._idx: int | None = None
+        self._reserved_hd: int | None = None
+        self._big_offset_check: int | None = None
         # ==
 
         # == The footer fields.
-        self._reserved_ft: int = None
+        self._reserved_ft: int | None = None
         # ==
 
         # == The start header fields.
-        self._start: int = None
-        self._cyclic_offset: int = None
+        self._start: int | None = None
+        self._cyclic_offset: int | None = None
         # start[-3]. Stores whether we are cyclic.
-        self._startn3: int = None
+        self._startn3: int | None = None
         # ==
 
-        self._reserved: int = None
-        self._group: Group = None
-        self._meta: Meta = None
-        self._slot_state: SlotState = None
+        self._reserved: int | None = None
+        self._group: Group | None = None
+        self._meta: Meta | None = None
+        self._slot_state: SlotState | None = None
 
     def preload(self) -> None:
         """
@@ -192,7 +190,7 @@ class Slot:
         need to worry about exceptions coming from them.
 
         Raises:
-            pwndbg.dbg_mod.Error: When reading memory fails.
+            pwndbg.dbg_mod.DebuggerError: When reading memory fails.
         """
         # == Read the p header.
         pheader = memory.read(self.p - 8, 8)
@@ -226,7 +224,7 @@ class Slot:
         cause any more memory reads nor raise any more exceptions.
 
         Raises:
-            pwndbg.dbg_mod.Error: When the meta is corrupt and/or
+            pwndbg.dbg_mod.DebuggerError: When the meta is corrupt and/or
                 reading memory fails.
         """
         # Make sure stride is valid.
@@ -254,7 +252,7 @@ class Slot:
     def offset(self) -> int:
         """
         Raises:
-            pwndbg.dbg_mod.Error: When reading memory fails.
+            pwndbg.dbg_mod.DebuggerError: When reading memory fails.
         """
         # https://elixir.bootlin.com/musl/v1.2.5/source/src/malloc/mallocng/meta.h#L132
         if self._offset is None:
@@ -272,7 +270,7 @@ class Slot:
     def pn3(self) -> int:
         """
         Raises:
-            pwndbg.dbg_mod.Error: When reading memory fails.
+            pwndbg.dbg_mod.DebuggerError: When reading memory fails.
         """
         if self._pn3 is None:
             self._pn3 = memory.u8(self.p - 3)
@@ -283,7 +281,7 @@ class Slot:
     def idx(self) -> int:
         """
         Raises:
-            pwndbg.dbg_mod.Error: When reading memory fails.
+            pwndbg.dbg_mod.DebuggerError: When reading memory fails.
         """
         # https://elixir.bootlin.com/musl/v1.2.5/source/src/malloc/mallocng/meta.h#L133
         if self._idx is None:
@@ -307,7 +305,7 @@ class Slot:
     def big_offset_check(self) -> int:
         """
         Raises:
-            pwndbg.dbg_mod.Error: When reading memory fails.
+            pwndbg.dbg_mod.DebuggerError: When reading memory fails.
         """
         # https://elixir.bootlin.com/musl/v1.2.5/source/src/malloc/mallocng/meta.h#L134
         if self._big_offset_check is None:
@@ -321,7 +319,7 @@ class Slot:
     def start(self) -> int:
         """
         Raises:
-            pwndbg.dbg_mod.Error: When reading meta fails.
+            pwndbg.dbg_mod.DebuggerError: When reading meta fails.
         """
         # We have this if-statement so Slot.from_start() can
         # populate _start, giving us lots of fields even with
@@ -338,7 +336,7 @@ class Slot:
         Returns zero if is_cyclic() is False.
 
         Raises:
-            pwndbg.dbg_mod.Error: When reading meta fails.
+            pwndbg.dbg_mod.DebuggerError: When reading meta fails.
         """
         # https://elixir.bootlin.com/musl/v1.2.5/source/src/malloc/mallocng/meta.h#L216
         # Not sure why musl saves it, it doesn't seem to use it.
@@ -357,7 +355,7 @@ class Slot:
     def startn3(self) -> int:
         """
         Raises:
-            pwndbg.dbg_mod.Error: When reading memory fails.
+            pwndbg.dbg_mod.DebuggerError: When reading memory fails.
         """
         if self._startn3 is None:
             if self.p == self.start:
@@ -377,7 +375,7 @@ class Slot:
         reserved_in_header() != 5.
 
         Raises:
-            pwndbg.dbg_mod.Error: When reading memory fails.
+            pwndbg.dbg_mod.DebuggerError: When reading memory fails.
         """
         # https://elixir.bootlin.com/musl/v1.2.5/source/src/malloc/mallocng/meta.h#L161
         if self._reserved_ft is None:
@@ -394,7 +392,7 @@ class Slot:
     def end(self) -> int:
         """
         Raises:
-            pwndbg.dbg_mod.Error: When reading meta fails.
+            pwndbg.dbg_mod.DebuggerError: When reading meta fails.
         """
         # https://elixir.bootlin.com/musl/v1.2.5/source/src/malloc/mallocng/free.c#L109
         return self.start + self.meta.stride - IB
@@ -406,7 +404,7 @@ class Slot:
         Returns -1 if reserved_in_header() == 7.
 
         Raises:
-            pwndbg.dbg_mod.Error: When reading memory fails.
+            pwndbg.dbg_mod.DebuggerError: When reading memory fails.
         """
         # https://elixir.bootlin.com/musl/v1.2.5/source/src/malloc/mallocng/meta.h#L161
         # Lots of asserts here..
@@ -431,7 +429,7 @@ class Slot:
     def nominal_size(self) -> int:
         """
         Raises:
-            pwndbg.dbg_mod.Error: When reading meta fails.
+            pwndbg.dbg_mod.DebuggerError: When reading meta fails.
         """
         # Special case (probably) freed slots (see Slot.reserved):
         if self.reserved == -1:
@@ -446,7 +444,7 @@ class Slot:
     def user_size(self) -> int:
         """
         Raises:
-            pwndbg.dbg_mod.Error: When reading meta fails.
+            pwndbg.dbg_mod.DebuggerError: When reading meta fails.
         """
         return self.nominal_size
 
@@ -454,7 +452,7 @@ class Slot:
     def slack(self) -> int:
         """
         Raises:
-            pwndbg.dbg_mod.Error: When reading meta fails.
+            pwndbg.dbg_mod.DebuggerError: When reading meta fails.
         """
         # https://elixir.bootlin.com/musl/v1.2.5/source/src/malloc/mallocng/meta.h#L199
         return (self.meta.stride - self.nominal_size - IB) // UNIT
@@ -473,7 +471,7 @@ class Slot:
     def meta(self) -> Meta:
         """
         Raises:
-            pwndbg.dbg_mod.Error: When reading memory fails.
+            pwndbg.dbg_mod.DebuggerError: When reading memory fails.
         """
         # https://elixir.bootlin.com/musl/v1.2.5/source/src/malloc/mallocng/meta.h#L140
         if self._meta is None:
@@ -489,26 +487,25 @@ class Slot:
             # the meta if the state is ALLOCATED.
             # We will do a heuristic check that should be good in most cases.
 
-            meta_says: SlotState = None
+            meta_says: SlotState | None = None
             try:
                 meta_says = self.meta.slotstate_at_index(self.idx)
-            except pwndbg.dbg_mod.Error:
+            except pwndbg.dbg_mod.DebuggerError:
                 # We can't reach the meta. Either the slot is not allocated
                 # or it is allocated but the meta pointer is corrupted.
                 meta_says = None
 
             if meta_says is not None:
                 self._slot_state = meta_says
+            # When a slot is freed, its p[-3] gets set to 0xFF so the
+            # offset to group start (and by extension, meta) is unrecoverable.
+            # We will check for this, although musl only ever sets this
+            # and never uses this as a source of truth.
+            elif self.pn3 == 0xFF:
+                # https://elixir.bootlin.com/musl/v1.2.5/source/src/malloc/mallocng/free.c#L112
+                self._slot_state = SlotState.FREED
             else:
-                # When a slot is freed, its p[-3] gets set to 0xFF so the
-                # offset to group start (and by extension, meta) is unrecoverable.
-                # We will check for this, although musl only ever sets this
-                # and never uses this as a source of truth.
-                if self.pn3 == 0xFF:
-                    # https://elixir.bootlin.com/musl/v1.2.5/source/src/malloc/mallocng/free.c#L112
-                    self._slot_state = SlotState.FREED
-                else:
-                    self._slot_state = SlotState.AVAIL
+                self._slot_state = SlotState.AVAIL
 
         return self._slot_state
 
@@ -545,22 +542,22 @@ class Slot:
     # constructors..
 
     @classmethod
-    def from_p(cls, p: int) -> "Slot":
+    def from_p(cls, p: int) -> Slot:
         return cls(p)
 
     @classmethod
-    def from_start(cls, start: int) -> "Slot":
+    def from_start(cls, start: int) -> Slot:
         # We need to check if we are cyclic or not.
         # See is_cyclic() and cyclic_offset() logic.
         sn3 = memory.u8(start - 3)
         if sn3 == 224:
             off = memory.u16(start - 2)
             obj = cls(start + off * UNIT)
-            obj._sn3 = sn3
+            obj._startn3 = sn3
         else:
             # freed / avail slots will also go into this branch.
             obj = cls(start)
-            obj._sn3 = obj._pn3 = sn3
+            obj._startn3 = obj._pn3 = sn3
 
         obj._start = start
 
@@ -621,17 +618,17 @@ class Meta:
     def __init__(self, addr: int) -> None:
         self.addr: int = addr
 
-        self._prev: int = None
-        self._next: int = None
-        self._mem: int = None
-        self._avail_mask: int = None
-        self._freed_mask: int = None
-        self._last_idx: int = None
-        self._freeable: int = None
-        self._sizeclass: int = None
-        self._maplen: int = None
+        self._prev: int | None = None
+        self._next: int | None = None
+        self._mem: int | None = None
+        self._avail_mask: int | None = None
+        self._freed_mask: int | None = None
+        self._last_idx: int | None = None
+        self._freeable: int | None = None
+        self._sizeclass: int | None = None
+        self._maplen: int | None = None
 
-        self._stride: int = None
+        self._stride: int | None = None
 
     def preload(self) -> None:
         """
@@ -644,7 +641,7 @@ class Meta:
         inaccessible memory exceptions here and not worry about it later.
 
         Raises:
-            pwndbg.dbg_mod.Error: When reading memory fails.
+            pwndbg.dbg_mod.DebuggerError: When reading memory fails.
         """
         ptrsize = pwndbg.aglib.arch.ptrsize
         endian = pwndbg.aglib.arch.endian
@@ -682,7 +679,7 @@ class Meta:
     def prev(self) -> int:
         """
         Raises:
-            pwndbg.dbg_mod.Error: When reading memory fails.
+            pwndbg.dbg_mod.DebuggerError: When reading memory fails.
         """
         if self._prev is None:
             self._prev = memory.read_pointer_width(self.addr)
@@ -693,7 +690,7 @@ class Meta:
     def next(self) -> int:
         """
         Raises:
-            pwndbg.dbg_mod.Error: When reading memory fails.
+            pwndbg.dbg_mod.DebuggerError: When reading memory fails.
         """
         if self._next is None:
             self._next = memory.read_pointer_width(self.addr + pwndbg.aglib.arch.ptrsize)
@@ -704,7 +701,7 @@ class Meta:
     def mem(self) -> int:
         """
         Raises:
-            pwndbg.dbg_mod.Error: When reading memory fails.
+            pwndbg.dbg_mod.DebuggerError: When reading memory fails.
         """
         if self._mem is None:
             self._mem = memory.read_pointer_width(self.addr + pwndbg.aglib.arch.ptrsize * 2)
@@ -715,7 +712,7 @@ class Meta:
     def avail_mask(self) -> int:
         """
         Raises:
-            pwndbg.dbg_mod.Error: When reading memory fails.
+            pwndbg.dbg_mod.DebuggerError: When reading memory fails.
         """
         if self._avail_mask is None:
             # While the type is technically a signed int, it makes more
@@ -728,7 +725,7 @@ class Meta:
     def freed_mask(self) -> int:
         """
         Raises:
-            pwndbg.dbg_mod.Error: When reading memory fails.
+            pwndbg.dbg_mod.DebuggerError: When reading memory fails.
         """
         if self._freed_mask is None:
             offset = pwndbg.aglib.arch.ptrsize * 3 + int_size()
@@ -741,7 +738,7 @@ class Meta:
     def last_idx(self) -> int:
         """
         Raises:
-            pwndbg.dbg_mod.Error: When reading memory fails.
+            pwndbg.dbg_mod.DebuggerError: When reading memory fails.
         """
         if self._last_idx is None:
             offset = pwndbg.aglib.arch.ptrsize * 3 + int_size() * 2
@@ -754,7 +751,7 @@ class Meta:
     def freeable(self) -> int:
         """
         Raises:
-            pwndbg.dbg_mod.Error: When reading memory fails.
+            pwndbg.dbg_mod.DebuggerError: When reading memory fails.
         """
         if self._freeable is None:
             offset = pwndbg.aglib.arch.ptrsize * 3 + int_size() * 2
@@ -766,7 +763,7 @@ class Meta:
     def sizeclass(self) -> int:
         """
         Raises:
-            pwndbg.dbg_mod.Error: When reading memory fails.
+            pwndbg.dbg_mod.DebuggerError: When reading memory fails.
         """
         if self._sizeclass is None:
             offset = pwndbg.aglib.arch.ptrsize * 3 + int_size() * 2
@@ -778,7 +775,7 @@ class Meta:
     def maplen(self) -> int:
         """
         Raises:
-            pwndbg.dbg_mod.Error: When reading memory fails.
+            pwndbg.dbg_mod.DebuggerError: When reading memory fails.
         """
         if self._maplen is None:
             offset = pwndbg.aglib.arch.ptrsize * 3 + int_size() * 2
@@ -797,12 +794,11 @@ class Meta:
         if self._stride is None:
             if not self.last_idx and self.maplen:
                 self._stride = self.maplen * 4096 - UNIT
+            elif self.sizeclass < len(size_classes):
+                self._stride = UNIT * size_classes[self.sizeclass]
             else:
-                if self.sizeclass < len(size_classes):
-                    self._stride = UNIT * size_classes[self.sizeclass]
-                else:
-                    # The meta is corrupted.
-                    self._stride = -1
+                # The meta is corrupted.
+                self._stride = -1
 
         return self._stride
 
@@ -874,10 +870,9 @@ class Meta:
         me = 1 << idx
         if self.freed_mask & me:
             return SlotState.FREED
-        elif self.avail_mask & me:
+        if self.avail_mask & me:
             return SlotState.AVAIL
-        else:
-            return SlotState.ALLOCATED
+        return SlotState.ALLOCATED
 
     @staticmethod
     def sizeof() -> int:
@@ -987,10 +982,10 @@ class MallocContext:
         self.meta_area_head: int = 0
         self.meta_area_tail: int = 0
         self.avail_meta_areas: int = 0
-        self.active: List[int] = []
-        self.usage_by_class: List[int] = []
-        self.unmap_seq: List[int] = []
-        self.bounces: List[int] = []
+        self.active: list[int] = []
+        self.usage_by_class: list[int] = []
+        self.unmap_seq: list[int] = []
+        self.bounces: list[int] = []
         self.seq: int = 0
         self.brk: int = 0
 
@@ -1055,19 +1050,19 @@ class MallocContext:
 
         assert len(size_classes) == 48
 
-        for i in range(len(size_classes)):
+        for _ in range(len(size_classes)):
             cur_active = next_int(ptrsize)
             self.active.append(cur_active)
 
-        for i in range(len(size_classes)):
+        for _ in range(len(size_classes)):
             cur_usage = next_int(size_tsize)
             self.usage_by_class.append(cur_usage)
 
-        for i in range(32):
+        for _ in range(32):
             cur_seq = next_int(uint8size)
             self.unmap_seq.append(cur_seq)
 
-        for i in range(32):
+        for _ in range(32):
             cur_bounce = next_int(uint8size)
             self.bounces.append(cur_bounce)
 
@@ -1102,13 +1097,13 @@ class MallocContext:
         return True
 
 
-class Mallocng(pwndbg.aglib.heap.heap.MemoryAllocator):
+class Mallocng:
     """
     Tracks the allocator state.
     By leveraging the __malloc_context symbol.
 
     Import this singleton class like:
-    from pwndbg.aglib.heap.mallocng import mallocng as ng
+    from pwndbg.aglib.heap.mallocng import ng
 
     and make sure that you have run ng.init_if_needed()
     before you used the object.
@@ -1118,8 +1113,8 @@ class Mallocng(pwndbg.aglib.heap.heap.MemoryAllocator):
         self.finished_init: bool = False
 
         self.ctx_addr: int = 0
-        self.ctx: Optional[MallocContext] = None
-        self.has_debug_syms: bool = False
+        self.ctx: MallocContext | None = None
+        self.has_internal_syms: bool = False
 
     def init_if_needed(self) -> bool:
         """
@@ -1139,12 +1134,13 @@ class Mallocng(pwndbg.aglib.heap.heap.MemoryAllocator):
             # Whoever called init_if_needed() needs to use the Mallocng
             # class, which needs an up-to-date view of __malloc_context,
             # so we will update it here.
+            assert self.ctx is not None, "Init was finished but self.ctx is not initialized?"
             self.ctx.load()
             return True
 
         self.ctx_addr = 0
         self.ctx = None
-        self.has_debug_syms = False
+        self.has_internal_syms = False
 
         # We will go in optimistically, and let set_ctx_addr() potentially
         # prove us wrong.
@@ -1162,26 +1158,27 @@ class Mallocng(pwndbg.aglib.heap.heap.MemoryAllocator):
         """
         uint64size = pwndbg.aglib.typeinfo.uint64.sizeof
 
-        self.ctx_addr = pwndbg.aglib.symbol.lookup_symbol_addr("__malloc_context")
-        if self.ctx_addr is not None:
-            self.has_debug_syms = True
+        ctx_addr_maybe: int | None = pwndbg.aglib.symbol.lookup_symbol_addr("__malloc_context")
+        if ctx_addr_maybe is not None:
+            self.ctx_addr = ctx_addr_maybe
+            self.has_internal_syms = True
             self.ctx = MallocContext(self.ctx_addr)
             return
 
         # No debug information :(
         self.ctx_addr = 0
-        self.has_debug_syms = False
+        self.has_internal_syms = False
 
         # We will find the __malloc_context object by searching memory for
         # the secret.
         # https://elixir.bootlin.com/musl/v1.2.5/source/src/malloc/mallocng/malloc.c#L50
         # Extract the secret first.
         # https://elixir.bootlin.com/musl/v1.2.5/source/src/malloc/mallocng/glue.h#L49
-        at_random = int(pwndbg.auxv.get()["AT_RANDOM"])
+        at_random = int(pwndbg.aglib.auxv.get()["AT_RANDOM"])
         secret = memory.read(at_random + 8, uint64size)
 
         secret_matches = list(
-            pwndbg.search.search(secret, executable=False, writable=True, aligned=uint64size)
+            pwndbg.aglib.search.search(secret, executable=False, writable=True, aligned=uint64size)
         )
 
         # There are going to be multiple matches. We don't
@@ -1189,18 +1186,20 @@ class Mallocng(pwndbg.aglib.heap.heap.MemoryAllocator):
         # (structures copying the secret). We want it either from the libc.so
         # mapping (if musl is dynamically linked) or the executable's
         # mapping (if musl is statically linked).
-        possible: List[Tuple[int, str]] = []
+        possible: list[tuple[int, str]] = []
         thread_stacks = pwndbg.aglib.stack.get().values()
 
         for sm in secret_matches:
             if any(sm in stack_page for stack_page in thread_stacks):
                 continue
 
-            mapping_name = pwndbg.aglib.vmmap.find(sm).objfile
-            if "[heap" in mapping_name:
+            mapping = pwndbg.aglib.vmmap.find(sm)
+            if mapping is None:
+                continue
+            if "[heap" in mapping.objfile:
                 continue
 
-            possible.append((sm, mapping_name))
+            possible.append((sm, mapping.objfile))
 
         if not possible:
             print(message.error("Couldn't find __malloc_context, even with heuristic."))
@@ -1213,28 +1212,36 @@ class Mallocng(pwndbg.aglib.heap.heap.MemoryAllocator):
 
         if pwndbg.dbg.selected_inferior().is_dynamically_linked():
             for addr, mapname in possible:
-                if mapname.endswith("libc.so"):
+                # Unlike glibc, for musl the libc and ld are loaded as one object file.
+                # On some distro's the object file shows up as libc
+                # (e.g. /usr/lib/musl/lib/libc.so on archlinux) and on some as ld
+                # (e.g. /usr/lib/ld-musl-x86_64.so.1 on fedora).
+                if mapname.endswith("libc.so") or "/ld-musl-" in mapname:
                     maybe_ctx = MallocContext(addr)
                     if maybe_ctx.looks_valid():
                         self.ctx_addr = addr
                         self.ctx = maybe_ctx
                         return
-                    else:
-                        known_invalid.add(addr)
+                    known_invalid.add(addr)
 
             for addr, mapname in possible:
-                if "libc" in mapname and addr not in known_invalid:
+                if addr in known_invalid:
+                    continue
+
+                # It is probably better for this matching to be overly eager than overly restrictive,
+                # we can fix it later if we ever actually encounter false positives.
+                # The .startswith() logic is there for CTF-type setups when the libc/ld is in the same folder as the binary.
+                if "/libc" in mapname or "/ld-" in mapname or mapname.startswith(("libc", "ld-")):
                     maybe_ctx = MallocContext(addr)
                     if maybe_ctx.looks_valid():
                         self.ctx_addr = addr
                         self.ctx = maybe_ctx
                         return
-                    else:
-                        known_invalid.add(addr)
+                    known_invalid.add(addr)
 
             print(
                 message.warn(
-                    "Couldn't find __malloc_context in a 'libc' mapping, trying elsewhere."
+                    "Couldn't find __malloc_context in a 'libc' or 'ld-' mapping, trying elsewhere."
                 )
             )
         else:
@@ -1244,7 +1251,7 @@ class Mallocng(pwndbg.aglib.heap.heap.MemoryAllocator):
             # how to do that though so fall through for now.
             pass
 
-        for addr, mapname in possible:
+        for addr, _mapname in possible:
             if addr not in known_invalid:
                 maybe_ctx = MallocContext(addr)
                 if maybe_ctx.looks_valid():
@@ -1276,13 +1283,9 @@ class Mallocng(pwndbg.aglib.heap.heap.MemoryAllocator):
                 )
             )
 
-    @override
-    def libc_has_debug_syms(self) -> bool:
-        return self.has_debug_syms
-
     def find_slot(
         self, address: int, metadata: bool = False, shallow: bool = False
-    ) -> Tuple[Optional[GroupedSlot], Optional[Slot]]:
+    ) -> tuple[GroupedSlot | None, Slot | None]:
         """
         Get the slot which contains this address.
 
@@ -1299,22 +1302,25 @@ class Mallocng(pwndbg.aglib.heap.heap.MemoryAllocator):
 
         Returns (None, None) if nothing is found.
         """
+        if self.ctx is None:
+            raise AssertionError("You didn't initialize ng.")
+
         metadata_offset = IB if metadata else 0
         # The group which contains a slot which contains `address`.
-        hit_group: Optional[Group] = None
+        hit_group: Group | None = None
 
         meta_area_addr = self.ctx.meta_area_head
         while meta_area_addr:
             try:
                 meta_area = MetaArea(meta_area_addr)
-            except pwndbg.dbg_mod.Error as e:
+            except pwndbg.dbg_mod.DebuggerError as e:
                 # Can't get `next` if the main_area is corrupted.
                 print(
                     message.error(
                         f"Mallocng.containing: Could not read meta_area ({e}), returning early."
                     )
                 )
-                return (None, None)
+                return None, None
 
             # Iterate over all metas in the meta_area.
             for i in range(meta_area.nslots):
@@ -1323,7 +1329,15 @@ class Mallocng(pwndbg.aglib.heap.heap.MemoryAllocator):
                     if not meta.mem:
                         # Skip unused metas.
                         continue
+                except pwndbg.dbg_mod.DebuggerError as e:
+                    print(
+                        message.error(
+                            f"Mallocng.containing: Could not read/parse meta.({e}), skipping it.."
+                        )
+                    )
+                    continue
 
+                try:
                     group = Group(meta.mem)
                     group.set_meta(meta)
 
@@ -1336,7 +1350,7 @@ class Mallocng(pwndbg.aglib.heap.heap.MemoryAllocator):
                         # Yes it is!
                         hit_group = group
                         break
-                except pwndbg.dbg_mod.Error as e:
+                except pwndbg.dbg_mod.DebuggerError as e:
                     print(
                         message.error(
                             "Mallocng.containing: Could not read/parse meta at"
@@ -1351,12 +1365,12 @@ class Mallocng(pwndbg.aglib.heap.heap.MemoryAllocator):
             meta_area_addr = meta_area.next
 
         if hit_group is None:
-            return (None, None)
+            return None, None
 
         # Need to read memory for the .contains_group() check.
-        hit_slot: Optional[Slot] = None
+        hit_slot: Slot | None = None
         # Contains extra information.
-        hit_grouped_slot: Optional[GroupedSlot] = None
+        hit_grouped_slot: GroupedSlot | None = None
 
         if shallow:
             backup_addr = hit_group.addr
@@ -1369,7 +1383,7 @@ class Mallocng(pwndbg.aglib.heap.heap.MemoryAllocator):
                 hit_grouped_slot = GroupedSlot(hit_group, slot_idx)
                 hit_slot = Slot.from_start(hit_grouped_slot.start)
                 return hit_grouped_slot, hit_slot
-            except pwndbg.dbg_mod.Error as e:
+            except pwndbg.dbg_mod.DebuggerError as e:
                 print(
                     message.error(
                         "Mallocng.containing: Failed reading memory while traversing"
@@ -1377,7 +1391,7 @@ class Mallocng(pwndbg.aglib.heap.heap.MemoryAllocator):
                         f"The initial match was for group @ {backup_addr}.\n"
                     )
                 )
-                return (None, None)
+                return None, None
 
         try:
             # Recursively go into deeper nested groups until we find a slot
@@ -1396,7 +1410,7 @@ class Mallocng(pwndbg.aglib.heap.heap.MemoryAllocator):
                     # top level group (either mmap()ed or donated).
                     # We could return *some* information to the callee
                     # but alas, let's be technically correct.
-                    return (None, None)
+                    return None, None
 
                 # Calculate the correct inner slot.
                 slot_idx = (address - valid_start) // hit_group.meta.stride
@@ -1414,7 +1428,7 @@ class Mallocng(pwndbg.aglib.heap.heap.MemoryAllocator):
 
             return hit_grouped_slot, hit_slot
 
-        except pwndbg.dbg_mod.Error as e:
+        except pwndbg.dbg_mod.DebuggerError as e:
             print(
                 message.error(
                     "Mallocng.containing: Failed reading memory while traversing"
@@ -1424,7 +1438,6 @@ class Mallocng(pwndbg.aglib.heap.heap.MemoryAllocator):
             # Could be None.
             return hit_grouped_slot, hit_slot
 
-    @override
     def containing(self, address: int, metadata: bool = False, shallow: bool = False) -> int:
         """
         Same as find_slot() but returns only the `start` address of the slot, or zero
@@ -1433,21 +1446,23 @@ class Mallocng(pwndbg.aglib.heap.heap.MemoryAllocator):
         found, _ = self.find_slot(address, metadata, shallow)
         if found is None:
             return 0
-        else:
-            return found.start
+        return found.start
 
-    def get_free_metas(self) -> Dict[int, Tuple[int, Meta]]:
+    def get_free_metas(self) -> dict[int, tuple[int, Meta]]:
         """
         Get all free metas by traversing the ctx.free_meta_head doubly
         linked list. Map them to their index in the list.
 
         Raises:
-            pwndbg.dbg_mod.Error: If some meta cannot be read or is
+            pwndbg.dbg_mod.DebuggerError: If some meta cannot be read or is
                 corrupted.
 
         Returns:
             A dictionary that maps: meta address -> (meta index in list, Meta object).
         """
+        if self.ctx is None:
+            raise AssertionError("You didn't initialize ng.")
+
         if self.ctx.free_meta_head == 0:
             return {}
 
@@ -1458,7 +1473,7 @@ class Mallocng(pwndbg.aglib.heap.heap.MemoryAllocator):
         # We could check for everything, but mallocng doesn't so lets not.
 
         start_meta = Meta(self.ctx.free_meta_head)
-        meta_dict: Dict[int, Tuple[int, Meta]] = {start_meta.addr: (0, start_meta)}
+        meta_dict: dict[int, tuple[int, Meta]] = {start_meta.addr: (0, start_meta)}
 
         idx = 1
         cur_meta = Meta(start_meta.next)
@@ -1474,6 +1489,9 @@ class Mallocng(pwndbg.aglib.heap.heap.MemoryAllocator):
         """
         Checks whether a meta is available.
         """
+        if self.ctx is None:
+            raise AssertionError("You didn't initialize ng.")
+
         # It seems all available metas are contiguous.
         # https://elixir.bootlin.com/musl/v1.2.5/source/src/malloc/mallocng/malloc.c#L109
         return (
@@ -1483,4 +1501,4 @@ class Mallocng(pwndbg.aglib.heap.heap.MemoryAllocator):
         )
 
 
-mallocng = Mallocng()
+ng = Mallocng()

@@ -7,45 +7,44 @@ from __future__ import annotations
 import binascii
 import re
 import string
-from typing import Dict
-from typing import List
-from typing import NamedTuple
-from typing import Tuple
+from dataclasses import dataclass
+from enum import Enum
+from enum import auto
 
-import capstone as C
+import capstone6pwndbg as C
 import unicorn as U
+import unicorn.ppc_const
 
-import pwndbg.aglib.arch
+import pwndbg.aglib
 import pwndbg.aglib.disasm.disassembly
 import pwndbg.aglib.memory
-import pwndbg.aglib.regs
 import pwndbg.aglib.strings
 import pwndbg.aglib.symbol
 import pwndbg.aglib.vmmap
 import pwndbg.chain
 import pwndbg.color.enhance as E
-import pwndbg.color.memory as M
-import pwndbg.dbg
+import pwndbg.color.memory as mem_color
+import pwndbg.dbg_mod
 import pwndbg.enhance
-import pwndbg.integration
 import pwndbg.lib.memory
 import pwndbg.lib.regs
 from pwndbg import color
 from pwndbg.aglib.disasm.instruction import PwndbgInstruction
 from pwndbg.color.syntax_highlight import syntax_highlight
+from pwndbg.lib.arch import PWNDBG_SUPPORTED_ARCHITECTURES_TYPE
 
 if pwndbg.dbg.is_gdblib_available():
     import gdb
 
 
-def parse_consts(u_consts) -> Dict[str, int]:
+def parse_consts(u_consts) -> dict[str, int]:
     """
     Unicorn "consts" is a python module consisting of a variable definition
     for each known entity. We repack it here as a dict for performance.
 
     Maps "UC_*" -> integer value of the constant
     """
-    consts: Dict[str, int] = {}
+    consts: dict[str, int] = {}
     for name in dir(u_consts):
         if name.startswith("UC_"):
             consts[name] = getattr(u_consts, name)
@@ -54,14 +53,14 @@ def parse_consts(u_consts) -> Dict[str, int]:
 
 # Generate Map<Register name, unicorn constant>
 def create_reg_to_const_map(
-    base_consts: Dict[str, int], additional_mapping: Dict[str, int] = None
-) -> Dict[str, int]:
+    base_consts: dict[str, int], additional_mapping: dict[str, int] | None = None
+) -> dict[str, int]:
     # base_consts is Map<"UC_*_REG_", constant>
     # additional mapping is the manually additions that add to the returned dict
 
     # Create a map of "register_name" -> Capstone ID, for faster lookup
     # Example of one field in the mapping for x86: { "RAX": 35 }
-    reg_to_const: Dict[str, int] = {}
+    reg_to_const: dict[str, int] = {}
 
     r = re.compile(r"^UC_.*_REG_(.*)$")
     for k, v in base_consts.items():
@@ -80,22 +79,23 @@ def create_reg_to_const_map(
 
 
 # Map our internal architecture names onto Unicorn Engine's architecture types.
-arch_to_UC = {
+arch_to_UC: dict[PWNDBG_SUPPORTED_ARCHITECTURES_TYPE, int] = {
     "i386": U.UC_ARCH_X86,
     "x86-64": U.UC_ARCH_X86,
     "mips": U.UC_ARCH_MIPS,
-    "sparc": U.UC_ARCH_SPARC,
+    # "sparc": U.UC_ARCH_SPARC,
     "arm": U.UC_ARCH_ARM,
     "armcm": U.UC_ARCH_ARM,
     "aarch64": U.UC_ARCH_ARM64,
-    # 'powerpc': U.UC_ARCH_PPC,
+    "powerpc": U.UC_ARCH_PPC,
     "rv32": U.UC_ARCH_RISCV,
     "rv64": U.UC_ARCH_RISCV,
     "s390x": U.UC_ARCH_S390X,
+    "m68k": U.UC_ARCH_M68K,
 }
 
 # Architecture specific maps: Map<"UC_*_REG_*",constant>
-arch_to_UC_consts = {
+arch_to_UC_consts: dict[PWNDBG_SUPPORTED_ARCHITECTURES_TYPE, dict[str, int]] = {
     "i386": parse_consts(U.x86_const),
     "x86-64": parse_consts(U.x86_const),
     "mips": parse_consts(U.mips_const),
@@ -103,13 +103,15 @@ arch_to_UC_consts = {
     "arm": parse_consts(U.arm_const),
     "armcm": parse_consts(U.arm_const),
     "aarch64": parse_consts(U.arm64_const),
+    "powerpc": parse_consts(unicorn.ppc_const),
     "rv32": parse_consts(U.riscv_const),
     "rv64": parse_consts(U.riscv_const),
     "s390x": parse_consts(U.s390x_const),
+    "m68k": parse_consts(U.m68k_const),
 }
 
 # Architecture specific maps: Map<reg_name, Unicorn constant>
-arch_to_reg_const_map = {
+arch_to_reg_const_map: dict[PWNDBG_SUPPORTED_ARCHITECTURES_TYPE, dict[str, int]] = {
     "i386": create_reg_to_const_map(arch_to_UC_consts["i386"]),
     "x86-64": create_reg_to_const_map(
         arch_to_UC_consts["x86-64"],
@@ -122,15 +124,56 @@ arch_to_reg_const_map = {
     "aarch64": create_reg_to_const_map(
         arch_to_UC_consts["aarch64"], {"CPSR": U.arm64_const.UC_ARM64_REG_NZCV}
     ),
+    "powerpc": create_reg_to_const_map(
+        arch_to_UC_consts["powerpc"],
+        {
+            "R0": unicorn.ppc_const.UC_PPC_REG_0,
+            "SP": unicorn.ppc_const.UC_PPC_REG_1,
+            "R2": unicorn.ppc_const.UC_PPC_REG_2,
+            "R3": unicorn.ppc_const.UC_PPC_REG_3,
+            "R4": unicorn.ppc_const.UC_PPC_REG_4,
+            "R5": unicorn.ppc_const.UC_PPC_REG_5,
+            "R6": unicorn.ppc_const.UC_PPC_REG_6,
+            "R7": unicorn.ppc_const.UC_PPC_REG_7,
+            "R8": unicorn.ppc_const.UC_PPC_REG_8,
+            "R9": unicorn.ppc_const.UC_PPC_REG_9,
+            "R10": unicorn.ppc_const.UC_PPC_REG_10,
+            "R11": unicorn.ppc_const.UC_PPC_REG_11,
+            "R12": unicorn.ppc_const.UC_PPC_REG_12,
+            "R13": unicorn.ppc_const.UC_PPC_REG_13,
+            "R14": unicorn.ppc_const.UC_PPC_REG_14,
+            "R15": unicorn.ppc_const.UC_PPC_REG_15,
+            "R16": unicorn.ppc_const.UC_PPC_REG_16,
+            "R17": unicorn.ppc_const.UC_PPC_REG_17,
+            "R18": unicorn.ppc_const.UC_PPC_REG_18,
+            "R19": unicorn.ppc_const.UC_PPC_REG_19,
+            "R20": unicorn.ppc_const.UC_PPC_REG_20,
+            "R21": unicorn.ppc_const.UC_PPC_REG_21,
+            "R22": unicorn.ppc_const.UC_PPC_REG_22,
+            "R23": unicorn.ppc_const.UC_PPC_REG_23,
+            "R24": unicorn.ppc_const.UC_PPC_REG_24,
+            "R25": unicorn.ppc_const.UC_PPC_REG_25,
+            "R26": unicorn.ppc_const.UC_PPC_REG_26,
+            "R27": unicorn.ppc_const.UC_PPC_REG_27,
+            "R28": unicorn.ppc_const.UC_PPC_REG_28,
+            "R29": unicorn.ppc_const.UC_PPC_REG_29,
+            "R30": unicorn.ppc_const.UC_PPC_REG_30,
+            "R31": unicorn.ppc_const.UC_PPC_REG_31,
+        },
+    ),
     "rv32": create_reg_to_const_map(arch_to_UC_consts["rv32"]),
     "rv64": create_reg_to_const_map(arch_to_UC_consts["rv64"]),
     "s390x": create_reg_to_const_map(arch_to_UC_consts["s390x"]),
+    "m68k": create_reg_to_const_map(
+        arch_to_UC_consts["m68k"],
+        {
+            "FP": U.m68k_const.UC_M68K_REG_A6,
+            "SP": unicorn.m68k_const.UC_M68K_REG_A7,
+            "PS": U.m68k_const.UC_M68K_REG_SR,
+        },
+    ),
 }
 
-# Architectures for which we want to enable virtual TLB mode
-enable_virtual_tlb = {
-    "s390x": True,
-}
 
 # combine the flags with | operator. -1 for all
 (
@@ -146,7 +189,7 @@ enable_virtual_tlb = {
 ) = (0, 1, 2, 4, 8, 16, 32, 64, 128)
 
 DEBUG = NO_DEBUG
-# DEBUG = -1 # ALL
+# DEBUG = -1  # ALL
 # DEBUG = DEBUG_EXECUTING | DEBUG_MEM_MAP | DEBUG_MEM_READ
 
 if DEBUG != NO_DEBUG:
@@ -161,6 +204,12 @@ else:
         pass
 
 
+# For debug printing
+DEBUG_MEM_FAULT_TYPE_NAME = {
+    U.UC_MEM_READ_UNMAPPED: "READ_UNMAPPED",
+    U.UC_MEM_WRITE_UNMAPPED: "WRITE_UNMAPPED",
+    U.UC_MEM_FETCH_UNMAPPED: "FETCH_UNMAPPED",
+}
 # Until Unicorn Engine provides full information about the specific instruction
 # being executed for all architectures, we must rely on Capstone to provide
 # that information.
@@ -200,6 +249,8 @@ BANNED_INSTRUCTIONS = {
     "aarch64": {C.aarch64.AARCH64_INS_MRS},
 }
 
+CPU_MODELS: dict[str, int] = {"m68k": U.m68k_const.UC_CPU_M68K_M68020}
+
 # https://github.com/unicorn-engine/unicorn/issues/550
 blacklisted_regs = ["ip", "cs", "ds", "es", "fs", "gs", "ss"]
 
@@ -209,14 +260,56 @@ e.until_jump()
 """
 
 
-class InstructionExecutedResult(NamedTuple):
-    address: int
-    size: int
+class EmulatorCrashReason(Enum):
+    INTERRUPT = (auto(),)
+    UNMAPPED_WRITE = auto()
+    UNMAPPED_READ = auto()
+    UNMAPPED_CPU_FETCH = auto()
+    """
+    This is set whenever the CPU fetches and instruction from unmapped location.
+    """
+
+
+@dataclass
+class EmulatorCrashData:
+    emulator_crash_reason: EmulatorCrashReason
+    fault_address: int
+    fault_written_value: int | None = None
+    """
+    If the fault type is WRITE, then this is set to the value
+    that we attempted to write
+    """
+
+
+@dataclass
+class InstructionExecutedResult:
+    success: bool
+    """
+    Did Unicorn successfully execute the instruction (without segfaulting/interrupt)
+    """
+    address: int | None
+    """
+    The instruction that was attempted
+    """
+    size: int | None
+    """
+    The size of the last instruction attempted
+    """
+    emulator_crash_data: EmulatorCrashData | None = None
 
 
 # Instantiating an instance of `Emulator` will start an instance
 # with a copy of the current processor state.
 class Emulator:
+    last_emulator_crash_data: EmulatorCrashData | None = None
+    """
+    This is set whenever some event that COULD cause a crash occurs.
+
+    For example, on a memory fault, this is set.
+
+    However, it may be benign, since we lazily copy memory into the emulator.
+    """
+
     def __init__(self) -> None:
         self.arch = pwndbg.aglib.arch.name
 
@@ -231,11 +324,14 @@ class Emulator:
         debug(DEBUG_INIT, "uc = U.Uc(%r, %r)", (arch_to_UC[self.arch], self.uc_mode))
         self.uc = U.Uc(arch_to_UC[self.arch], self.uc_mode)
 
-        if enable_virtual_tlb.get(self.arch, False):
-            debug(DEBUG_INIT, "# Setting TLB mode to virtual")
-            self.uc.ctl_set_tlb_mode(U.UC_TLB_VIRTUAL)  # type: ignore[attr-defined]
+        if (cpu_model := CPU_MODELS.get(self.arch)) is not None:
+            debug(DEBUG_INIT, "# Setting CPU model to %x", (cpu_model,))
+            self.uc.ctl_set_cpu_model(cpu_model)
 
-        self.regs: pwndbg.lib.regs.RegisterSet = pwndbg.aglib.regs.current
+        debug(DEBUG_INIT, "# Setting TLB mode to virtual")
+        self.uc.ctl_set_tlb_mode(U.UC_TLB_VIRTUAL)  # type: ignore[attr-defined]
+
+        self.reg_set: pwndbg.lib.regs.RegisterSet = pwndbg.aglib.regs.current
 
         # Whether the emulator is allowed to emulate instructions
         # There are cases when the emulator is incorrect or we want to disable it for certain instruction types,
@@ -243,18 +339,20 @@ class Emulator:
         self.valid = True
 
         # Jump tracking state
-        self._prev = None
-        self._prev_size = None
-        self._curr = None
+        self._prev: int | None = None
+        self._prev_size: int | None = None
+        self._curr: int | None = None
 
         # The address of the last successfully executed instruction using single_step
-        self.last_pc = None
+        self.last_pc: int | None = None
+
+        self.last_emulator_crash_data = None
 
         # (address_successfully_executed, size_of_instruction)
-        self.last_single_step_result = InstructionExecutedResult(None, None)
+        self.last_single_step_result = InstructionExecutedResult(False, None, None)
 
         # Initialize the register state
-        for emu_reg in self.regs.emulated_regs_order:
+        for emu_reg in self.reg_set.emulated_regs_order:
             reg = emu_reg.name
             enum = self.get_reg_enum(reg)
 
@@ -265,7 +363,7 @@ class Emulator:
             if reg in blacklisted_regs:
                 debug(DEBUG_INIT, "Skipping blacklisted register %r", reg)
                 continue
-            value = getattr(pwndbg.aglib.regs, reg)
+            value = pwndbg.aglib.regs.read_reg(reg)
             if None in (enum, value):
                 if reg not in blacklisted_regs:
                     debug(DEBUG_INIT, "# Could not set register %r", reg)
@@ -295,7 +393,7 @@ class Emulator:
 
     @property
     def last_step_succeeded(self) -> bool:
-        return None not in self.last_single_step_result
+        return self.last_single_step_result.success
 
     def read_register(self, name: str):
         reg = self.get_reg_enum(name)
@@ -305,6 +403,9 @@ class Emulator:
 
         return None
         # raise AttributeError(f"AttributeError: {self!r} object has no register {name!r}")
+
+    def pc(self) -> int:
+        return self.read_register(self.reg_set.pc)
 
     # Read size worth of memory, return None on error
     def read_memory(self, address: int, size: int) -> bytes | None:
@@ -348,7 +449,7 @@ class Emulator:
     # Recursively dereference memory, return list of addresses
     # read_size typically must be either 1, 2, 4, or 8. It dictates the size to read
     # Naturally, if it is less than the pointer size, then only one value would be telescoped
-    def telescope(self, address: int, limit: int, read_size: int = None) -> List[int]:
+    def telescope(self, address: int, limit: int, read_size: int | None = None) -> list[int]:
         read_size = read_size if read_size is not None else pwndbg.aglib.arch.ptrsize
 
         result = [address]
@@ -357,7 +458,7 @@ class Emulator:
         if not read_size <= 8:
             return result
 
-        for i in range(limit):
+        for _ in range(limit):
             if result.count(address) >= 2:
                 break
 
@@ -379,12 +480,10 @@ class Emulator:
         return self.format_telescope_list(address_list, limit)
 
     def format_telescope_list(
-        self, chain: List[int], limit: int, enhance_string_len: int = None
+        self, chain: list[int], limit: int, enhance_string_len: int = None
     ) -> str:
         # Code is near identical to pwndbg.chain.format, but takes into account reading from
         # the emulator's memory when necessary
-        arrow_left = pwndbg.chain.c.arrow(f" {pwndbg.chain.config_arrow_left} ")
-        arrow_right = pwndbg.chain.c.arrow(f" {pwndbg.chain.config_arrow_right} ")
 
         # Colorize the chain
         rest = []
@@ -392,7 +491,7 @@ class Emulator:
             symbol = pwndbg.aglib.symbol.resolve_addr(link) or None
             if symbol:
                 symbol = f"{link:#x} ({symbol})"
-            rest.append(M.get(link, symbol))
+            rest.append(mem_color.get(link, symbol))
 
         # If the dereference limit is zero, skip any enhancements.
         if limit == 0:
@@ -404,20 +503,25 @@ class Emulator:
         # Enhance the last entry
         # If there are no pointers (e.g. eax = 0x41414141), then enhance it
         if len(chain) == 1:
-            enhanced = self.telescope_enhance(
+            return self.telescope_enhance(
                 chain[-1], code=True, enhance_string_len=enhance_string_len
             )
-        elif len(chain) < limit + 1:
+        if len(chain) < limit + 1:
             enhanced = self.telescope_enhance(
                 chain[-2], code=True, enhance_string_len=enhance_string_len
             )
         else:
             enhanced = pwndbg.chain.c.contiguous_marker(f"{pwndbg.chain.config_contiguous}")
 
-        if len(chain) == 1:
-            return enhanced
+        arrow_right = pwndbg.chain.c.arrow(f" {pwndbg.chain.config_arrow_right} ")
 
-        return arrow_right.join(rest) + arrow_left + enhanced
+        # Show left arrow if we finished dereferencing the chain, otherwise, use right arrow
+        if len(chain) <= limit:
+            arrow_last = pwndbg.chain.c.arrow(f" {pwndbg.chain.config_arrow_left} ")
+        else:
+            arrow_last = arrow_right
+
+        return arrow_right.join(rest) + arrow_last + enhanced
 
     def telescope_enhance(self, value: int, code: bool = True, enhance_string_len: int = None):
         # Near identical to pwndbg.enhance.enhance, just read from emulator memory
@@ -437,12 +541,9 @@ class Emulator:
 
         # For the purpose of following pointers, don't display
         # anything on the stack or heap as 'code'
-        if "[stack" in page.objfile or "[heap" in page.objfile:
-            rwx = exe = False
-
-        # If integration doesn't think it's in a function, don't display it as code.
-        if not pwndbg.integration.provider.is_in_function(value):
-            rwx = exe = False
+        if page.is_stack or page.is_heap:
+            rwx = False
+            exe = False
 
         if exe:
             pwndbg_instr = pwndbg.aglib.disasm.disassembly.one_raw(value)
@@ -511,7 +612,7 @@ class Emulator:
         else:
             return E.integer(pwndbg.enhance.int_str(intval0))
 
-        retval_final: Tuple[str] = tuple(filter(lambda x: x is not None, retval))
+        retval_final: tuple[str] = tuple(filter(lambda x: x is not None, retval))
 
         if len(retval_final) == 0:
             return E.unknown("???")
@@ -549,18 +650,10 @@ class Emulator:
 
         return sz[:max_string_len] + "..."
 
-    def __getattr__(self, name: str):
-        reg = self.get_reg_enum(name)
-
-        if reg:
-            return self.uc.reg_read(reg)
-
-        raise AttributeError(f"AttributeError: {self!r} object has no attribute {name!r}")
-
     def update_pc(self, pc=None) -> None:
         if pc is None:
             pc = pwndbg.aglib.regs.pc
-        self.uc.reg_write(self.get_reg_enum(self.regs.pc), pc)
+        self.uc.reg_write(self.get_reg_enum(self.reg_set.pc), pc)
 
     def read_thumb_bit(self) -> int:
         """
@@ -571,13 +664,13 @@ class Emulator:
 
         Return None if the Thumb bit is not relevent to the current architecture
 
-        Mimics the `read_thumb_bit` function defined in aglib/arch.py
+        Mimics the `read_thumb_bit` function defined in aglib/arch_mod.py
         """
         if self.arch == "arm":
-            if (cpsr := self.cpsr) is not None:
+            if (cpsr := self.read_register("cpsr")) is not None:
                 return (cpsr >> 5) & 1
         elif self.arch == "armcm":
-            if (xpsr := self.xpsr) is not None:
+            if (xpsr := self.read_register("xpsr")) is not None:
                 return (xpsr >> 24) & 1
         return 0
 
@@ -591,12 +684,16 @@ class Emulator:
         if arch == "armcm":
             mode |= (
                 (U.UC_MODE_MCLASS | U.UC_MODE_THUMB)
-                if (pwndbg.aglib.regs.xpsr & (1 << 24))
+                if (pwndbg.aglib.regs.read_reg("xpsr") & (1 << 24))
                 else U.UC_MODE_MCLASS
             )
 
         elif arch in ("arm", "aarch64"):
-            mode |= U.UC_MODE_THUMB if (pwndbg.aglib.regs.cpsr & (1 << 5)) else U.UC_MODE_ARM
+            mode |= (
+                U.UC_MODE_THUMB
+                if (pwndbg.aglib.regs.read_reg("cpsr") & (1 << 5))
+                else U.UC_MODE_ARM
+            )
 
         elif (
             arch == "mips"
@@ -604,7 +701,11 @@ class Emulator:
             and "isa32r6" in gdb.newest_frame().architecture().name()
         ):
             mode |= U.UC_MODE_MIPS32R6
+        elif arch == "sparc":
+            mode |= {4: U.UC_MODE_SPARC32, 8: U.UC_MODE_SPARC64}[pwndbg.aglib.arch.ptrsize]
         elif arch == "s390x":
+            pass  # fails with invalid mode error otherwise
+        elif arch == "m68k":
             pass  # fails with invalid mode error otherwise
         else:
             mode |= {4: U.UC_MODE_32, 8: U.UC_MODE_64}[pwndbg.aglib.arch.ptrsize]
@@ -616,16 +717,18 @@ class Emulator:
 
         return mode
 
-    def map_page(self, page) -> bool:
+    def map_page(self, page: int) -> bool:
         page = pwndbg.lib.memory.page_align(page)
         size = pwndbg.lib.memory.PAGE_SIZE
+
+        # TODO: for Sparc, page size must be 0x2000
 
         debug(DEBUG_MEM_MAP, "# Mapping %#x-%#x", (page, page + size))
 
         try:
             data = pwndbg.aglib.memory.read(page, size)
             data = bytes(data)
-        except pwndbg.dbg_mod.Error:
+        except pwndbg.dbg_mod.DebuggerError:
             debug(DEBUG_MEM_MAP, "Could not map page %#x during emulation! [exception]", page)
             return False
 
@@ -642,8 +745,32 @@ class Emulator:
 
         return True
 
-    def hook_mem_invalid(self, uc, access, address, size: int, value, user_data) -> bool:
-        debug(DEBUG_MEM_MAP, "# Invalid access at %#x, attempting to map the page", address)
+    def hook_mem_invalid(
+        self, uc, access: int, address: int, size: int, value: int, user_data
+    ) -> bool:
+        debug(
+            DEBUG_MEM_MAP,
+            "# Invalid access at %#x, attempting to map the page. Fault type %s",
+            (address, DEBUG_MEM_FAULT_TYPE_NAME.get(access, access)),
+        )
+
+        if access == U.UC_MEM_FETCH_UNMAPPED:
+            # NOTE: we do NOT use the `address` value. The original address
+            # has been masked with an address mask (such as 52 bits for x86)
+            # However, for the user, we want to display the full contents of original address.
+            # We can just read the PC to get this.
+            pc = self.pc()
+            self.last_emulator_crash_data = EmulatorCrashData(
+                EmulatorCrashReason.UNMAPPED_CPU_FETCH, pc
+            )
+        elif access == U.UC_MEM_READ_UNMAPPED:
+            self.last_emulator_crash_data = EmulatorCrashData(
+                EmulatorCrashReason.UNMAPPED_READ, address
+            )
+        elif access == U.UC_MEM_WRITE_UNMAPPED:
+            self.last_emulator_crash_data = EmulatorCrashData(
+                EmulatorCrashReason.UNMAPPED_WRITE, address, value
+            )
 
         # Page-align the start address
         start = pwndbg.lib.memory.page_align(address)
@@ -661,12 +788,17 @@ class Emulator:
 
         return True
 
-    def hook_intr(self, uc, intno, user_data) -> None:
+    def hook_intr(self, uc, intno: int, user_data) -> None:
         """
         We never want to emulate through an interrupt.  Just stop.
         """
         debug(DEBUG_INTERRUPT, "Got an interrupt - %d", intno)
         self.valid = False
+
+        self.last_emulator_crash_data = EmulatorCrashData(
+            EmulatorCrashReason.INTERRUPT,
+            None,
+        )
         self.uc.emu_stop()
 
     def get_reg_enum(self, reg: str) -> int | None:
@@ -675,34 +807,14 @@ class Emulator:
 
         Also supports general registers like 'sp' and 'pc'.
         """
-        if not self.regs:
+        if not self.reg_set:
             return None
 
-        # If we're looking for an exact register ('eax', 'ebp', 'r0') then
-        # we can look those up easily.
-        #
-        #  'eax' ==> enum
-        #
-        # if reg in self.regs.all:
+        # Look up the Unicorn enum for an exact register ('eax', 'ebp', 'r0')
+        # This does not handle aliases, such as "sp" or "pc"
         e = self.const_regs.get(reg.upper(), None)
         if e is not None:
             return e
-
-        # If we're looking for an abstract register which *is* accounted for,
-        # we can also do an indirect lookup.
-        #
-        #   'pc' ==> 'eip' ==> enum
-        #
-        if hasattr(self.regs, reg):
-            return self.get_reg_enum(getattr(self.regs, reg))
-
-        # If we're looking for an abstract register which does not exist on
-        # the RegisterSet objects, we need to do an indirect lookup.
-        #
-        #   'sp' ==> 'stack' ==> 'esp' ==> enum
-        #
-        elif reg == "sp":
-            return self.get_reg_enum(self.regs.stack)
 
         return None
 
@@ -715,8 +827,10 @@ class Emulator:
         debug(DEBUG_HOOK_CHANGE, "uc.hook_del(*%r, **%r)", (a, kw))
         return self.uc.hook_del(*a, **kw)
 
-    # Can throw a UcError(status)
     def emu_start(self, *a, **kw):
+        """
+        Can throw a UcError(status)
+        """
         debug(DEBUG_EMU_START_STOP, "uc.emu_start(*%r, **%r)", (a, kw))
         return self.uc.emu_start(*a, **kw)
 
@@ -727,7 +841,7 @@ class Emulator:
     def emulate_with_hook(self, hook, count=512) -> None:
         ident = self.hook_add(U.UC_HOOK_CODE, hook)
 
-        pc: int = self.pc
+        pc: int = self.pc()
         # Unicorn appears to disregard the UC_MODE_THUMB mode passed into the constructor, and instead
         # determines Thumb mode based on the PC that is passed to the `emu_start` function
         # https://github.com/unicorn-engine/unicorn/issues/391
@@ -738,6 +852,13 @@ class Emulator:
         # which have Thumb mode transitions, Unicorn will internally handle them.
         pc |= self.read_thumb_bit()
 
+        # Tell Unicorn that we want to stop at some explicit exit points, and
+        # then make the list of exit points empty.
+        # This prevents Unicorn from using the "until" argument (second argument below),
+        # which would cause it to always stop before executing at address 0 (which may be mapped!)
+        self.uc.ctl_exits_enabled(True)
+        self.uc.ctl_set_exits([])
+
         try:
             self.emu_start(pc, 0, count=count)
         finally:
@@ -747,7 +868,7 @@ class Emulator:
         debug(DEBUG_MEM_READ, "uc.mem_read(*%r, **%r)", (a, kw))
         return self.uc.mem_read(*a, **kw)
 
-    def until_jump(self, pc: int = None):
+    def until_jump(self, pc: int | None = None) -> tuple[int, int]:
         """
         Emulates instructions starting at the specified address until the
         program counter is set to an address which does not linearly follow
@@ -783,25 +904,18 @@ class Emulator:
         return self._prev, self._curr
 
     def until_jump_hook_code(self, _uc, address, instruction_size: int, _user_data) -> None:
-        # We have not emulated any instructions yet.
-        if self._prev is None:
-            pass
-
-        # We have moved forward one linear instruction, no branch or the
-        # branch target was the next instruction.
-        elif self._prev + self._prev_size == address:
-            pass
+        # We have not emulated any instructions yet
+        # Or we have moved forward one linear instruction (no branching)
+        if (self._prev is None) or (self._prev + self._prev_size == address):
+            self._prev = address
+            self._prev_size = instruction_size
+            return
 
         # We have branched!
         # The previous instruction does not immediately precede this one.
-        else:
-            self._curr = address
-            debug(DEBUG_EXECUTING, "%#x %#X --> %#x", (self._prev, self._prev_size, self._curr))
-            self.emu_stop()
-            return
-
-        self._prev = address
-        self._prev_size = instruction_size
+        self._curr = address
+        debug(DEBUG_EXECUTING, "%#x %#X --> %#x", (self._prev, self._prev_size, self._curr))
+        self.emu_stop()
 
     def until_call(self, pc=None):
         addr, target = self.until_jump(pc)
@@ -827,22 +941,20 @@ class Emulator:
         )
         self.until_syscall_address = address
 
-    def single_step(self, pc=None, instruction: PwndbgInstruction | None = None) -> Tuple[int, int]:
-        """Steps one instruction.
-
-        Yields:
-            Each iteration, yields a tuple of (address_just_executed, instruction_size).
-
-            Returns (None, None) upon failure to execute the instruction
+    def single_step(
+        self, pc: int | None = None, instruction: PwndbgInstruction | None = None
+    ) -> InstructionExecutedResult:
+        """
+        Steps one instruction.
         """
 
         # If the emulator has been manually marked as invalid, we should no longer step it
         if not self.valid:
-            return InstructionExecutedResult(None, None)
+            return InstructionExecutedResult(False, None, None)
 
-        self.last_single_step_result = InstructionExecutedResult(None, None)
+        pc = pc or self.pc()
 
-        pc = pc or self.pc
+        self.last_single_step_result = InstructionExecutedResult(False, pc, None)
 
         if instruction is None:
             instruction = pwndbg.aglib.disasm.disassembly.one_raw(pc)
@@ -865,15 +977,24 @@ class Emulator:
         try:
             self.single_step_hook_hit_count = 0
             self.emulate_with_hook(self.single_step_hook_code, count=1)
+
+            # If we hit an interrupt, we set .valid = False
             if not self.valid:
-                return InstructionExecutedResult(None, None)
+                if (
+                    self.last_emulator_crash_data is not None
+                    and self.last_emulator_crash_data.fault_address is None
+                ):
+                    self.last_emulator_crash_data.fault_address = pc
+                return InstructionExecutedResult(False, None, None, self.last_emulator_crash_data)
 
             # If above call does not throw an Exception, we successfully executed the instruction
             self.last_pc = pc
-            debug(DEBUG_EXECUTING, "Unicorn now at pc=%#x", self.pc)
+            debug(DEBUG_EXECUTING, "Unicorn now at pc=%#x", self.pc())
         except U.unicorn.UcError:
             debug(DEBUG_EXECUTING, "Emulator failed to execute instruction")
-            self.last_single_step_result = InstructionExecutedResult(None, None)
+            self.last_single_step_result = InstructionExecutedResult(
+                False, None, None, self.last_emulator_crash_data
+            )
 
         return self.last_single_step_result
 
@@ -892,30 +1013,32 @@ class Emulator:
         # So we use a counter to ensure the code run only once
         if self.single_step_hook_hit_count == 0:
             debug(DEBUG_EXECUTING, "# single_step: %#-8x", address)
-            self.last_single_step_result = InstructionExecutedResult(address, instruction_size)
+            self.last_single_step_result = InstructionExecutedResult(
+                True, address, instruction_size
+            )
             self.single_step_hook_hit_count += 1
 
     # For debugging
     def dumpregs(self) -> None:
         for reg in (
-            list(self.regs.retaddr)
-            + list(self.regs.misc)
-            + list(self.regs.common)
-            + list(self.regs.flags)
+            list(self.reg_set.retaddr)
+            + list(self.reg_set.misc)
+            + list(self.reg_set.common)
+            + list(self.reg_set.flags)
         ):
             enum = self.get_reg_enum(reg)
 
             if not reg or enum is None:
-                print("# Could not dump register %r" % (reg,))
+                print(f"# Could not dump register {reg!r}")
                 continue
 
             name = f"U.x86_const.UC_X86_REG_{reg.upper()}"
             value = self.uc.reg_read(enum)
-            print("uc.reg_read(%s) ==> %x" % (name, value))
+            print(f"uc.reg_read({name}) ==> {value:x}")
 
     def trace_hook(self, _uc, address, instruction_size: int, _user_data) -> None:
         data = binascii.hexlify(self.mem_read(address, instruction_size))
         debug(DEBUG_TRACE, "# trace_hook: %#-8x %r", (address, data))
 
     def __repr__(self) -> str:
-        return f"Valid: {self.valid}, PC: {self.pc:#x}"
+        return f"Valid: {self.valid}, PC: {self.pc():#x}"

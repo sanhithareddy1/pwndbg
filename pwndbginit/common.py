@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+import cProfile
 import hashlib
 import logging
 import os
 import shutil
 import subprocess
 import sys
+import time
+from logging import StreamHandler
 from pathlib import Path
-from typing import List
-from typing import Tuple
+from typing import TextIO
 
 
 def hash_file(file_path: str | Path) -> str:
@@ -24,17 +26,17 @@ def hash_file(file_path: str | Path) -> str:
 
 def run_uv_install(
     binary_path: os.PathLike[str], src_root: Path, venv_path: Path, dev: bool = False
-) -> Tuple[str, str, int]:
+) -> tuple[str, str, int]:
     # Check if the package was installed using: `uv tool install --editable .[lldb,gdb]`
     # Tools are located at: ${HOME}/.local/share/uv/tools/${TOOL_NAME}/uv-receipt.toml
     is_tool_install = (venv_path / "uv-receipt.toml").exists()
     if is_tool_install:
         tool_name = venv_path.name
-        command: List[str] = [str(binary_path), "tool", "upgrade", tool_name]
+        command: list[str] = [str(binary_path), "tool", "upgrade", tool_name]
     else:
-        # We don't want to quietly uninstall dependencies by just specifying
-        # `--extra gdb` so we will be conservative and pull all extras in.
-        command = [str(binary_path), "sync", "--all-extras"]
+        # --inexact makes it so any installed extras aren't uninstalled
+        # (it will also leave in dropped deps, but what can you do /shrug)
+        command = [str(binary_path), "sync", "--inexact"]
         if dev:
             command.append("--all-groups")
     logging.debug(f"Updating deps with command: {' '.join(command)}")
@@ -93,29 +95,102 @@ def update_deps(src_root: Path) -> None:
             print(stdout)
     else:
         print(stderr, file=sys.stderr)
+        print("\x1b[31mERROR: Pwndbg failed to update with the above uv error.\x1b[0m")
+        print(
+            "\x1b[31m"
+            "ERROR: Re-run with PWNDBG_NO_AUTOUPDATE=1 if you intend to run without an update."
+            "\x1b[0m"
+        )
+        sys.exit(return_code)
 
 
-def skip_autoupdate(src_root) -> bool:
-    no_auto_update = os.getenv("PWNDBG_NO_AUTOUPDATE") is not None
-    if no_auto_update:
-        return True
-
+def is_editable_install(src_root: Path) -> bool:
     # If pwndbg is installed in `/venv/lib/pythonX.Y/site-packages/pwndbg/`,
     # the `.pwndbg_root` file will not exist because `src_root` will point to the
     # `/venv/lib/pythonX.Y/site-packages/` directory, not the original source directory
     #
     # However, if pwndbg is installed in editable mode (our recommended way), this file will exist,
     # and the condition will be False, allowing auto-update.
-    is_system_install = not (src_root / ".pwndbg_root").exists()
-    if is_system_install:
+    return (src_root / ".pwndbg_root").exists()
+
+
+def skip_autoupdate(src_root: Path) -> bool:
+    no_auto_update = os.getenv("PWNDBG_NO_AUTOUPDATE") is not None
+    if no_auto_update:
+        return True
+
+    if not is_editable_install(src_root):
         return True
 
     return False
 
 
-def verify_venv():
+def verify_venv() -> None:
     src_root = Path(__file__).parent.parent.resolve()
     if skip_autoupdate(src_root):
         return
 
     update_deps(src_root)
+
+
+def setup_load_profiler() -> tuple[cProfile.Profile, float | None]:
+    profiler = cProfile.Profile()
+
+    load_profile_start_time: float | None = None
+    if os.environ.get("PWNDBG_PROFILE") == "1":
+        load_profile_start_time = time.time()
+        profiler.enable()
+
+    return (profiler, load_profile_start_time)
+
+
+def init_logger() -> logging.StreamHandler[TextIO]:
+    log_level_env = os.environ.get("PWNDBG_LOGLEVEL", "WARNING")
+    log_level = getattr(logging, log_level_env.upper())
+
+    root_logger = logging.getLogger()
+    root_logger.setLevel(log_level)
+
+    # Add a custom StreamHandler we will use to customize log message formatting. We
+    # configure the handler later, after pwndbg has been imported.
+    handler = logging.StreamHandler()
+    root_logger.addHandler(handler)
+
+    return handler
+
+
+def pre_debugger_init() -> None:
+    """
+    Initialization to run before any debugger-specific stuff gets loaded.
+    """
+    import pwndbg
+
+    # Marker used to detect double-loading (checked in ../gdbinit.py).
+    # Can happen if you run `pwndbg /bin/sh` and have `source /path/to/gdbinit.py`
+    # in your `~/.gdbinit`.
+    # Note that the variable name is a bit deceptive since this also gets set
+    # from `gdb` + `source /path/to/gdbinit.py` and not only the `pwndbg` command,
+    # but renaming it now will cause desync for users who have different versions
+    # of pwndbg installed.
+    pwndbg._is_loaded_from_pwndbg = True
+
+
+def post_debugger_init(
+    profiler, load_profile_start_time: float | None, log_handler: StreamHandler[TextIO]
+) -> None:
+    """
+    Initialization to run after Debugger.setup() gets run.
+    """
+    import pwndbg
+    import pwndbg.log
+    import pwndbg.profiling
+
+    pwndbg.profiling.init(profiler, load_profile_start_time)
+    assert pwndbg.profiling.profiler is not None
+
+    if os.environ.get("PWNDBG_PROFILE") == "1":
+        pwndbg.profiling.profiler.stop("pwndbg-load.pstats")
+        pwndbg.profiling.profiler.start()
+
+    # ColorFormatter relies on pwndbg being loaded, so we can't set it up until now
+    log_handler.setFormatter(pwndbg.log.ColorFormatter())

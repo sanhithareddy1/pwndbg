@@ -3,14 +3,16 @@ from __future__ import annotations
 import argparse
 
 import pwndbg
-import pwndbg.aglib.arch
+import pwndbg.aglib
 import pwndbg.aglib.memory
-import pwndbg.aglib.regs
+import pwndbg.aglib.vmmap
 import pwndbg.commands
+import pwndbg.dbg_mod
 import pwndbg.hexdump
 from pwndbg.color import message
 from pwndbg.commands import CommandCategory
 from pwndbg.lib.config import PARAM_ZUINTEGER
+from pwndbg.lib.config import Parameter
 
 pwndbg.config.add_param("hexdump-width", 16, "line width of hexdump command")
 pwndbg.config.add_param("hexdump-bytes", 64, "number of bytes printed by hexdump command")
@@ -39,18 +41,16 @@ pwndbg.config.add_param(
 
 
 def address_or_module_name(s) -> int:
-    addr_or_str: int | str = pwndbg.commands.sloppy_gdb_parse(s)
+    addr_or_str: int | str = pwndbg.commands.parse_command_argument_to_int_or_str(s)
     if isinstance(addr_or_str, str):
         module_name = addr_or_str
         pages = list(filter(lambda page: module_name in page.objfile, pwndbg.aglib.vmmap.get()))
         if pages:
             return pages[0].vaddr
-        else:
-            raise argparse.ArgumentTypeError(f"Could not find pages for module {module_name}")
-    elif isinstance(addr_or_str, int):
+        raise argparse.ArgumentTypeError(f"Could not find pages for module {module_name}")
+    if isinstance(addr_or_str, int):
         return addr_or_str
-    else:
-        raise argparse.ArgumentTypeError("Unknown hexdump argument type.")
+    raise argparse.ArgumentTypeError("Unknown hexdump argument type.")
 
 
 def format_c(data: bytes) -> str:
@@ -82,7 +82,13 @@ parser.add_argument(
     help="Address or module name to dump",
 )
 parser.add_argument(
-    "count", nargs="?", default=pwndbg.config.hexdump_bytes, help="Number of bytes to dump"
+    "count",
+    type=int,
+    nargs="?",
+    # doing it this way rather than in the function body shows a nice (default: x)
+    # text in the command help
+    default=pwndbg.config.hexdump_bytes,
+    help="Number of bytes to dump",
 )
 parser.add_argument(
     "-C",
@@ -97,7 +103,14 @@ parser.add_argument(
 
 @pwndbg.commands.Command(parser, category=CommandCategory.MEMORY)
 @pwndbg.commands.OnlyWhenRunning
-def hexdump(address, count=pwndbg.config.hexdump_bytes, code: str | None = None) -> None:
+def hexdump(address: str | int, count: int | Parameter, code: str | None = None) -> None:
+    # strip the Parameter type
+    count = int(count)
+
+    if count <= 0:
+        print(f"count must be larger than 0 (is {count}).")
+        return
+
     if hexdump.repeat:
         address = hexdump.last_address
     else:
@@ -152,7 +165,7 @@ def hexdump(address, count=pwndbg.config.hexdump_bytes, code: str | None = None)
     try:
         data = pwndbg.aglib.memory.read(address, count, partial=True)
         hexdump.last_address = address + count
-    except pwndbg.dbg_mod.Error as e:
+    except pwndbg.dbg_mod.DebuggerError as e:
         print(e)
         return
 

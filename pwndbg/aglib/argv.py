@@ -1,11 +1,10 @@
 from __future__ import annotations
 
 import pwndbg
-import pwndbg.aglib.arch
+import pwndbg.aglib
 import pwndbg.aglib.memory
-import pwndbg.aglib.regs
 import pwndbg.aglib.typeinfo
-from pwndbg.dbg import EventType
+import pwndbg.dbg_mod
 
 #: Total number of arguments
 _argc_numbers: int = None
@@ -24,10 +23,10 @@ _stack_ptr: int = None
 _was_updated = False
 
 
-@pwndbg.dbg.event_handler(EventType.START)
+@pwndbg.dbg.event_handler(pwndbg.dbg_mod.EventType.START)
 def update() -> None:
     if not pwndbg.dbg.selected_inferior().is_linux():
-        return None
+        return
 
     global _stack_ptr
     global _was_updated
@@ -48,7 +47,7 @@ def update_state() -> None:
     global _envc_numbers
 
     if _was_updated:
-        return None
+        return
     _was_updated = True
 
     sp = _stack_ptr
@@ -57,8 +56,8 @@ def update_state() -> None:
 
     try:
         _argc_numbers = pwndbg.aglib.memory.u(sp, ptrbits)
-    except pwndbg.dbg_mod.Error:
-        return None
+    except pwndbg.dbg_mod.DebuggerError:
+        return
 
     sp += ptrsize
     _argv_ptr = sp
@@ -74,7 +73,7 @@ def update_state() -> None:
         while pwndbg.aglib.memory.u(sp, ptrbits):
             sp += ptrsize
             _envc_numbers += 1
-    except pwndbg.dbg_mod.Error:
+    except pwndbg.dbg_mod.DebuggerError:
         pass
 
 

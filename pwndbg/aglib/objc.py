@@ -9,23 +9,24 @@ work on all versions of Darwin.
 
 from __future__ import annotations
 
-from typing import Callable
-from typing import Generator
+from collections.abc import Callable
+from collections.abc import Generator
 from typing import Generic
-from typing import List
-from typing import Tuple
 from typing import TypeVar
+from typing import assert_never
 
 from typing_extensions import override
 
 import pwndbg
-import pwndbg.aglib.arch
+import pwndbg.aglib
 import pwndbg.aglib.macho
 import pwndbg.aglib.memory
 import pwndbg.aglib.symbol
 import pwndbg.aglib.typeinfo
+import pwndbg.lib.config
+import pwndbg.lib.functions
 from pwndbg.aglib.disasm.instruction import PwndbgInstruction
-from pwndbg.dbg import Type
+from pwndbg.dbg_mod import Type
 
 T = TypeVar("T")
 
@@ -203,8 +204,7 @@ class _ClassRwPtr:
         ptr = pwndbg.aglib.memory.read_pointer_width(self._ptr + 8)
         if ptr & 1 == 1:
             return _ClassRwExtPtr(ptr & ~1)
-        else:
-            return _ClassRoPtr(ptr)
+        return _ClassRoPtr(ptr)
 
 
 class _ClassDataBitsPtr:
@@ -384,6 +384,8 @@ class _ListArray(Generic[T]):
         elif tag == 2:
             # This is a relative list of lists.
             for ll in _RelativeListOfLists(self._ty, ptr).entries():
+                if ll is None:
+                    continue
                 yield from ll.get_list().entries()
 
 
@@ -527,7 +529,7 @@ class Object:
         if isinstance(self._id, _IdRaw):
             isa = _IsaPtr(self._id.addr)
             return isa.get_class()
-        elif isinstance(self._id, _IdTagged):
+        if isinstance(self._id, _IdTagged):
             return self._id.lookup_class()
 
 
@@ -547,35 +549,29 @@ class Class(Object):
         data = self._data_bits().data()
         if isinstance(data, _ClassRoPtr):
             return data
-        elif isinstance(data, _ClassRwPtr):
+        if isinstance(data, _ClassRwPtr):
             ro_or_rw_ext = data.ro_or_rw_ext()
             if isinstance(ro_or_rw_ext, _ClassRwExtPtr):
                 return ro_or_rw_ext.ro()
-            elif isinstance(ro_or_rw_ext, _ClassRoPtr):
+            if isinstance(ro_or_rw_ext, _ClassRoPtr):
                 return ro_or_rw_ext
-            else:
-                # FIXME: Should be `typing.assert_never`, needs Python 3.11
-                assert False
+            assert_never(ro_or_rw_ext)
         else:
-            # FIXME: Should be `typing.assert_never`, needs Python 3.11
-            assert False
+            assert_never(data)
 
     def _rw_ext(self) -> _ClassRwExtPtr | None:
         data = self._data_bits().data()
         if isinstance(data, _ClassRoPtr):
             return None
-        elif isinstance(data, _ClassRwPtr):
+        if isinstance(data, _ClassRwPtr):
             ro_or_rw_ext = data.ro_or_rw_ext()
             if isinstance(ro_or_rw_ext, _ClassRwExtPtr):
                 return ro_or_rw_ext
-            elif isinstance(ro_or_rw_ext, _ClassRoPtr):
+            if isinstance(ro_or_rw_ext, _ClassRoPtr):
                 return None
-            else:
-                # FIXME: Should be `typing.assert_never`, needs Python 3.11
-                assert False
+            assert_never(ro_or_rw_ext)
         else:
-            # FIXME: Should be `typing.assert_never`, needs Python 3.11
-            assert False
+            assert_never(data)
 
     @property
     def superclass(self) -> Class | None:
@@ -722,6 +718,13 @@ class Selector:
         self._ptr = ptr
 
     @property
+    def address(self) -> int:
+        """
+        The address at which this selector lives.
+        """
+        return self._ptr
+
+    @property
     def name(self) -> bytes:
         """
         Retrieves the name of this selector.
@@ -770,9 +773,7 @@ class Method:
                 # To resolve selectors of small method pointers in the shared cache,
                 # we have to look up the identity of @selector(🤯).
                 rel = (
-                    pwndbg.aglib.macho.shared_cache()
-                    .objc_builtin_selectors()
-                    .lookup("🤯".encode("utf-8"))
+                    pwndbg.aglib.macho.shared_cache().objc_builtin_selectors().lookup("🤯".encode())
                 )
                 ptr = rel + pwndbg.aglib.memory.s32(base)
             else:
@@ -783,8 +784,7 @@ class Method:
                 ptr = pwndbg.aglib.memory.read_pointer_width(ref)
 
             return Selector(ptr)
-        else:
-            return Selector(_ptrauth_strip(pwndbg.aglib.memory.read_pointer_width(base)))
+        return Selector(_ptrauth_strip(pwndbg.aglib.memory.read_pointer_width(base)))
 
     @property
     def types(self) -> bytes:
@@ -826,11 +826,10 @@ class Method:
             ptr = base + 8
             offset = pwndbg.aglib.memory.s32(ptr)
             return ptr + offset
-        else:
-            ptr = base + 16
-            return _ptrauth_strip(
-                pwndbg.aglib.memory.read_pointer_width(base + pwndbg.aglib.typeinfo.ptrsize)
-            )
+        ptr = base + 16
+        return _ptrauth_strip(
+            pwndbg.aglib.memory.read_pointer_width(base + pwndbg.aglib.typeinfo.ptrsize)
+        )
 
 
 class _MethodList(_EntList[Method]):
@@ -856,12 +855,11 @@ class _MethodList(_EntList[Method]):
         if self.flags() & self.SMALL_METHOD_LIST_FLAG != 0:
             # This is a small pointer list.
             return (ptr & ~3) | 1
-        elif self._ptr & self.BIG_SIGNED_METHOD_LIST_FLAG:
+        if self._ptr & self.BIG_SIGNED_METHOD_LIST_FLAG:
             # This is a big signed poitner list.
             return (ptr & ~3) | 2
-        else:
-            # No tag or flag. This is a big pointer list.
-            return ptr & ~3
+        # No tag or flag. This is a big pointer list.
+        return ptr & ~3
 
     @override
     def _addr_from_ptr(self, ptr: int) -> int:
@@ -910,7 +908,7 @@ class _ClassPropertyList(_EntList[ClassProperty]):
         return ClassProperty(ptr)
 
 
-def _parse_method_type_array(ty: bytes, depth: int) -> Tuple[Type, int] | None:
+def _parse_method_type_array(ty: bytes, depth: int) -> tuple[Type, int] | None:
     """
     Parses a typed array entry in an Objective-C method type string.
     """
@@ -925,7 +923,7 @@ def _parse_method_type_array(ty: bytes, depth: int) -> Tuple[Type, int] | None:
     return inner[0].pointer(), inner[1] + 2
 
 
-def _parse_method_type_pointer(ty: bytes, depth: int) -> Tuple[Type, int] | None:
+def _parse_method_type_pointer(ty: bytes, depth: int) -> tuple[Type, int] | None:
     """
     Parses a typed pointer entry in an Objective-C method type string.
     """
@@ -937,7 +935,7 @@ def _parse_method_type_pointer(ty: bytes, depth: int) -> Tuple[Type, int] | None
     return inner[0].pointer(), inner[1] + 1
 
 
-def _parse_method_type_id_typed(ty: bytes, depth: int) -> Tuple[Type, int] | None:
+def _parse_method_type_id_typed(ty: bytes, depth: int) -> tuple[Type, int] | None:
     """
     Parses a typed `id` entry in an Objective-C method type string.
     """
@@ -950,7 +948,7 @@ def _parse_method_type_id_typed(ty: bytes, depth: int) -> Tuple[Type, int] | Non
     return pwndbg.aglib.typeinfo.lookup_types("id"), end + 1
 
 
-def _parse_method_type(ty: bytes, depth: int) -> Tuple[Type, int] | None:
+def _parse_method_type(ty: bytes, depth: int) -> tuple[Type, int] | None:
     """
     Parses a single entry in an Objective-C method type string.
     """
@@ -1077,8 +1075,8 @@ def try_resolve_call_at_current_pc(insn: PwndbgInstruction) -> pwndbg.lib.functi
             # TODO: Support resolution of Objective-C method calls in x86-64.
             return None
 
-        obj_ptr = getattr(pwndbg.aglib.regs, obj_reg)
-        sel_ptr = getattr(pwndbg.aglib.regs, sel_reg)
+        obj_ptr = pwndbg.aglib.regs.read_reg(obj_reg)
+        sel_ptr = pwndbg.aglib.regs.read_reg(sel_reg)
 
         obj = Object(obj_ptr)
         sel = Selector(sel_ptr)
@@ -1088,7 +1086,7 @@ def try_resolve_call_at_current_pc(insn: PwndbgInstruction) -> pwndbg.lib.functi
         clss = obj.cls
         while clss is not None:
             try:
-                method = next((method for method in clss.methods if method.sel.name == sel.name))
+                method = next(method for method in clss.methods if method.sel.name == sel.name)
                 break
             except StopIteration:
                 pass
@@ -1112,7 +1110,7 @@ def try_resolve_call_at_current_pc(insn: PwndbgInstruction) -> pwndbg.lib.functi
         # Because of that, we try to extract some information only on a best-
         # effort basis, since we don't know whether it will be truly useful, or
         # if the program is actively trying to confuse us.
-        sel_args: List[bytes] = [b"id", b"sel"]
+        sel_args: list[bytes] = [b"id", b"sel"]
         sel_last_args_idx = 0
         while len(sel_args) < max_method_argument_count.value:
             index = sel.name.find(b":", sel_last_args_idx)
@@ -1129,7 +1127,7 @@ def try_resolve_call_at_current_pc(insn: PwndbgInstruction) -> pwndbg.lib.functi
         fn_rettype = types[0] if len(types) > 0 else None
 
         # Build the function using the information we got.
-        fn_args: List[pwndbg.lib.functions.Argument] = []
+        fn_args: list[pwndbg.lib.functions.Argument] = []
         fn_args_unk_count = 0
         for arg_i in range(max(len(types) - 1, len(sel_args))):
             if arg_i < len(sel_args):
@@ -1156,3 +1154,29 @@ def try_resolve_call_at_current_pc(insn: PwndbgInstruction) -> pwndbg.lib.functi
 
     # Not a an Objective-C call or not a type we know about.
     return None
+
+
+def classes_per_module() -> Generator[tuple[str, int, Generator[Class]]]:
+    """
+    Looks up the Objective-C classes present in the metadata from modules in the
+    address space of the currently running process.
+
+    Returns a generator that yields tuples of (module_name, section_address, classes).
+    """
+    for (
+        address,
+        size,
+        section,
+        module,
+    ) in pwndbg.dbg.selected_inferior().module_section_locations():
+        # __objc_classlist is a simple array of pointers to the classes in a
+        # module, so we look for it.
+        if section == "__objc_classlist":
+            yield module, address, _classes_in_objc_classlist(address, size)
+
+
+def _classes_in_objc_classlist(address: int, size: int) -> Generator[Class]:
+    # Instantiate a class for every pointer in the __objc_classlist array.
+    for i in range(size // pwndbg.aglib.typeinfo.ptrsize):
+        ptr = pwndbg.aglib.memory.read_pointer_width(address + i * pwndbg.aglib.typeinfo.ptrsize)
+        yield Class(ptr)

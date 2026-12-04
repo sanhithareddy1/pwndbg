@@ -2,7 +2,7 @@
 # slab
 
 ```text
-usage: slab [-h] {list,info,contains} ...
+usage: slab [-h] {list,info,contains,sheaf} ...
 
 ```
 
@@ -14,6 +14,91 @@ Prints information about the linux kernel's slab allocator SLUB.
 |command||
 
 ### Optional arguments
+
+|Short|Long|Help|
+| :--- | :--- | :--- |
+|-h|--help|show this help message and exit|
+
+### **slab list**
+
+```text
+usage: slab list [-h] [filter]
+
+```
+
+List SLUB caches filtered by name.
+#### Positional arguments
+
+|Positional Argument|Help|
+| :--- | :--- |
+|filter_|Only show caches that contain the given filter string|
+
+#### Optional arguments
+
+|Short|Long|Help|
+| :--- | :--- | :--- |
+|-h|--help|show this help message and exit|
+
+### **slab info**
+
+```text
+usage: slab info [-h] [-v] [-c CPU] [-n NODE] [-p] [-a] name [name ...]
+
+```
+
+Dump information about a cache.
+#### Positional arguments
+
+|Positional Argument|Help|
+| :--- | :--- |
+|names||
+
+#### Optional arguments
+
+|Short|Long|Help|
+| :--- | :--- | :--- |
+|-h|--help|show this help message and exit|
+|-v|--verbose||
+|-c|--cpu|CPU to display|
+|-n|--node||
+|-p|--partial|displays partial lists|
+|-a|--active|displays the active list|
+
+### **slab contains**
+
+```text
+usage: slab contains [-h] addr [addr ...]
+
+```
+
+Get the cache for an address.
+#### Positional arguments
+
+|Positional Argument|Help|
+| :--- | :--- |
+|addresses||
+
+#### Optional arguments
+
+|Short|Long|Help|
+| :--- | :--- | :--- |
+|-h|--help|show this help message and exit|
+
+### **slab sheaf**
+
+```text
+usage: slab sheaf [-h] addr [addr ...]
+
+```
+
+Dump a slab sheaf (struct slab_sheaf) at the given address. Requires a kernel with SLUB percpu sheaves (Linux >= 7.0).
+#### Positional arguments
+
+|Positional Argument|Help|
+| :--- | :--- |
+|addresses|address of a struct slab_sheaf|
+
+#### Optional arguments
 
 |Short|Long|Help|
 | :--- | :--- | :--- |

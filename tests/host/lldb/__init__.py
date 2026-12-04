@@ -5,7 +5,6 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import List
 
 from ...host import TestHost
 from ...host import TestResult
@@ -54,13 +53,15 @@ class LLDBTestHost(TestHost):
 
         return subprocess.run(
             [interpreter, "-m", "tests.host.lldb.launch_guest"],
+            # don't give lldb our terminal (unless we're using --pdb)
+            stdin=subprocess.DEVNULL if capture else None,
             capture_output=capture,
             text=True,
             env=env,
             cwd=self._pwndbg_root,
         )
 
-    def collect(self) -> List[str]:
+    def collect(self) -> list[str]:
         result = self._launch("COLLECT", None, True, False)
         names = _collection_from_pytest(result, self._pwndbg_root, self._pytest_root)
 

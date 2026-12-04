@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import gdb
 import pytest
-from capstone.aarch64_const import AARCH64_INS_BL
+from capstone6pwndbg.aarch64_const import AARCH64_INS_BL
 
+import pwndbg
 import pwndbg.aglib.disasm.disassembly
-import pwndbg.aglib.nearpc
-import pwndbg.aglib.stack
+import pwndbg.aglib.memory
 import pwndbg.aglib.symbol
-import pwndbg.dbg
+import pwndbg.dbg_mod
 from pwndbg.aglib.disasm.instruction import InstructionCondition
 
 from . import get_binary
@@ -89,12 +91,12 @@ def test_aarch64_branch_enhancement(qemu_assembly_run):
         "   0x101012c <end>         mov    x0, #0        X0 => 0\n"
         "   0x1010130 <end+4>       mov    x8, #0x5d     X8 => 0x5d\n"
         "   0x1010134 <end+8>       svc    #0\n"
-        "   0x1010138 <end+12>      nop    \n"
-        "   0x101013c <end+16>      nop    \n"
-        "   0x1010140 <end+20>      nop    \n"
-        "   0x1010144 <end+24>      nop    \n"
-        "   0x1010148 <end+28>      nop    \n"
-        "   0x101014c <end+32>      nop    \n"
+        "   0x1010138 <end+12>      nop   \n"
+        "   0x101013c <end+16>      nop   \n"
+        "   0x1010140 <end+20>      nop   \n"
+        "   0x1010144 <end+24>      nop   \n"
+        "   0x1010148 <end+28>      nop   \n"
+        "   0x101014c <end+32>      nop   \n"
         "────────────────────────────────────────────────────────────────────────────────\n"
     )
 
@@ -138,14 +140,14 @@ def test_aarch64_syscall_annotation(qemu_assembly_run):
         " ► 0x1010120 <_start>       mov    x0, #0            X0 => 0\n"
         "   0x1010124 <_start+4>     mov    x8, #0x5d         X8 => 0x5d\n"
         "   0x1010128 <_start+8>     svc    #0 <SYS_exit>\n"
-        "   0x101012c <_start+12>    nop    \n"
-        "   0x1010130 <_start+16>    nop    \n"
-        "   0x1010134 <_start+20>    nop    \n"
-        "   0x1010138 <_start+24>    nop    \n"
-        "   0x101013c <_start+28>    nop    \n"
-        "   0x1010140 <_start+32>    nop    \n"
-        "   0x1010144 <_start+36>    nop    \n"
-        "   0x1010148 <_start+40>    nop    \n"
+        "   0x101012c <_start+12>    nop   \n"
+        "   0x1010130 <_start+16>    nop   \n"
+        "   0x1010134 <_start+20>    nop   \n"
+        "   0x1010138 <_start+24>    nop   \n"
+        "   0x101013c <_start+28>    nop   \n"
+        "   0x1010140 <_start+32>    nop   \n"
+        "   0x1010144 <_start+36>    nop   \n"
+        "   0x1010148 <_start+40>    nop   \n"
         "────────────────────────────────────────────────────────────────────────────────\n"
     )
 
@@ -182,14 +184,14 @@ def test_aarch64_be_disassembly(qemu_assembly_run):
         " ► 0x1010120 <_start>       mov    x0, #0            X0 => 0\n"
         "   0x1010124 <_start+4>     mov    x8, #0x5d         X8 => 0x5d\n"
         "   0x1010128 <_start+8>     svc    #0 <SYS_exit>\n"
-        "   0x101012c <_start+12>    nop    \n"
-        "   0x1010130 <_start+16>    nop    \n"
-        "   0x1010134 <_start+20>    nop    \n"
-        "   0x1010138 <_start+24>    nop    \n"
-        "   0x101013c <_start+28>    nop    \n"
-        "   0x1010140 <_start+32>    nop    \n"
-        "   0x1010144 <_start+36>    nop    \n"
-        "   0x1010148 <_start+40>    nop    \n"
+        "   0x101012c <_start+12>    nop   \n"
+        "   0x1010130 <_start+16>    nop   \n"
+        "   0x1010134 <_start+20>    nop   \n"
+        "   0x1010138 <_start+24>    nop   \n"
+        "   0x101013c <_start+28>    nop   \n"
+        "   0x1010140 <_start+32>    nop   \n"
+        "   0x1010144 <_start+36>    nop   \n"
+        "   0x1010148 <_start+40>    nop   \n"
         "────────────────────────────────────────────────────────────────────────────────\n"
     )
 
@@ -255,7 +257,7 @@ def test_aarch64_conditional_jump_output(qemu_assembly_run):
         "   0x1010148 <D>           cmp    x2, x3       0xa - 0x0     CPSR => 0x20000000 [ n z C v q pan il d a i f el sp ]\n"
         "   0x101014c <D+4>       ✘ b.eq   E                           <E>\n"
         " \n"
-        "   0x1010150 <D+8>         nop    \n"
+        "   0x1010150 <D+8>         nop   \n"
         "   0x1010154 <E>         ✔ b.ne   F                           <F>\n"
         "    ↓\n"
         "   0x101015c <F>           mov    x0, #0       X0 => 0\n"
@@ -408,7 +410,7 @@ def test_aarch64_store_instructions(qemu_assembly_run):
     expected = (
         "LEGEND: STACK | HEAP | CODE | DATA | WX | RODATA\n"
         "─────────────────────[ DISASM / aarch64 / set emulate on ]──────────────────────\n"
-        " ► 0x1010180 <stores>       ldr    x4, stores+56     X4, [stores+56] => 0x10201d8 (value1) ◂— 0\n"
+        "b► 0x1010180 <stores>       ldr    x4, stores+56     X4, [stores+56] => 0x10201d8 (value1) ◂— 0\n"
         "   0x1010184 <stores+4>     strb   w0, [x4]          [value1] <= 0xf0\n"
         "   0x1010188 <stores+8>     ldr    x5, stores+64     X5, [stores+64] => 0x10201d9 (value2) ◂— 0\n"
         "   0x101018c <stores+12>    strh   w0, [x5]          [value2] <= 0xdef0\n"
@@ -483,7 +485,7 @@ def test_aarch64_load_instructions(qemu_assembly_run):
     expected = (
         "LEGEND: STACK | HEAP | CODE | DATA | WX | RODATA\n"
         "─────────────────────[ DISASM / aarch64 / set emulate on ]──────────────────────\n"
-        " ► 0x101017c <loads>       ldrb   w9, [x4]          W9, [value1] => 0xf0\n"
+        "b► 0x101017c <loads>       ldrb   w9, [x4]          W9, [value1] => 0xf0\n"
         "   0x1010180 <loads+4>     ldrsb  w10, [x4]         W10, [value1] => 0xfffffff0\n"
         "   0x1010184 <loads+8>     ldrh   w12, [x5]         W12, [value2] => 0xdef0\n"
         "   0x1010188 <loads+12>    ldrsh  w13, [x5]         W13, [value2] => 0xffffdef0\n"
@@ -550,11 +552,11 @@ def test_aarch64_write_cpsr_when_zero(qemu_assembly_run):
         "   0x1010140 <exit>        mov    x0, #0            X0 => 0\n"
         "   0x1010144 <exit+4>      mov    x8, #0x5d         X8 => 0x5d\n"
         "   0x1010148 <exit+8>      svc    #0 <SYS_exit>\n"
-        "   0x101014c <exit+12>     nop    \n"
-        "   0x1010150 <exit+16>     nop    \n"
-        "   0x1010154 <exit+20>     nop    \n"
-        "   0x1010158 <exit+24>     nop    \n"
-        "   0x101015c <exit+28>     nop    \n"
+        "   0x101014c <exit+12>     nop   \n"
+        "   0x1010150 <exit+16>     nop   \n"
+        "   0x1010154 <exit+20>     nop   \n"
+        "   0x1010158 <exit+24>     nop   \n"
+        "   0x101015c <exit+28>     nop   \n"
         "────────────────────────────────────────────────────────────────────────────────\n"
     )
 
@@ -695,7 +697,7 @@ def test_aarch64_shifts_and_extends_in_memory_operands(qemu_assembly_run):
         "   0x1010160 <_start+8>     mov    w3, #-1                   W3 => 0xffffffff\n"
         "   0x1010164 <_start+12>    ldr    x1, [x2, w3, sxtw]        X1, [msg+15] => 0x5756555453525150 ('PQRSTUVW')\n"
         "   0x1010168 <_start+16>    ldr    x1, [x2, w3, sxtw #3]     X1, [msg+8] => 0x504f4e4d4c4b4a49 ('IJKLMNOP')\n"
-        "   0x101016c <_start+20>    nop    \n"
+        "   0x101016c <_start+20>    nop   \n"
         "\n"
         "\n"
         "\n"
@@ -792,15 +794,15 @@ def test_aarch64_banned_instructions(qemu_assembly_run):
         "─────────────────────[ DISASM / aarch64 / set emulate on ]──────────────────────\n"
         " ► 0x1010120 <_start>       mrs    x3, TPIDR_EL0\n"
         "   0x1010124 <_start+4>     add    x2, x3, x4\n"
-        "   0x1010128 <_start+8>     nop    \n"
-        "   0x101012c <_start+12>    nop    \n"
-        "   0x1010130 <_start+16>    nop    \n"
-        "   0x1010134 <_start+20>    nop    \n"
-        "   0x1010138 <_start+24>    nop    \n"
-        "   0x101013c <_start+28>    nop    \n"
-        "   0x1010140 <_start+32>    nop    \n"
-        "   0x1010144 <_start+36>    nop    \n"
-        "   0x1010148 <_start+40>    nop    \n"
+        "   0x1010128 <_start+8>     nop   \n"
+        "   0x101012c <_start+12>    nop   \n"
+        "   0x1010130 <_start+16>    nop   \n"
+        "   0x1010134 <_start+20>    nop   \n"
+        "   0x1010138 <_start+24>    nop   \n"
+        "   0x101013c <_start+28>    nop   \n"
+        "   0x1010140 <_start+32>    nop   \n"
+        "   0x1010144 <_start+36>    nop   \n"
+        "   0x1010148 <_start+40>    nop   \n"
         "────────────────────────────────────────────────────────────────────────────────\n"
     )
 
@@ -831,20 +833,20 @@ def test_aarch64_cross_arch_patch(qemu_assembly_run):
         " ► 0x1010120 <_start>       mov    x0, #0            X0 => 0\n"
         "   0x1010124 <_start+4>     mov    x8, #0x5d         X8 => 0x5d\n"
         "   0x1010128 <_start+8>     svc    #0 <SYS_exit>\n"
-        "   0x101012c <_start+12>    nop    \n"
-        "   0x1010130 <_start+16>    nop    \n"
-        "   0x1010134 <_start+20>    nop    \n"
-        "   0x1010138 <_start+24>    nop    \n"
-        "   0x101013c <_start+28>    nop    \n"
-        "   0x1010140 <_start+32>    nop    \n"
-        "   0x1010144 <_start+36>    nop    \n"
-        "   0x1010148 <_start+40>    nop    \n"
+        "   0x101012c <_start+12>    nop   \n"
+        "   0x1010130 <_start+16>    nop   \n"
+        "   0x1010134 <_start+20>    nop   \n"
+        "   0x1010138 <_start+24>    nop   \n"
+        "   0x101013c <_start+28>    nop   \n"
+        "   0x1010140 <_start+32>    nop   \n"
+        "   0x1010144 <_start+36>    nop   \n"
+        "   0x1010148 <_start+40>    nop   \n"
         "────────────────────────────────────────────────────────────────────────────────\n"
     )
 
     assert dis == expected_before
 
-    gdb.execute("patch $pc 'nop; nop; nop'")
+    gdb.execute('patch $pc "nop; nop; nop"')
 
     dis = gdb.execute("context disasm", to_string=True)
     dis = pwndbg.color.strip(dis)
@@ -852,17 +854,17 @@ def test_aarch64_cross_arch_patch(qemu_assembly_run):
     expected_after = (
         "LEGEND: STACK | HEAP | CODE | DATA | WX | RODATA\n"
         "─────────────────────[ DISASM / aarch64 / set emulate on ]──────────────────────\n"
-        " ► 0x1010120 <_start>       nop    \n"
-        "   0x1010124 <_start+4>     nop    \n"
-        "   0x1010128 <_start+8>     nop    \n"
-        "   0x101012c <_start+12>    nop    \n"
-        "   0x1010130 <_start+16>    nop    \n"
-        "   0x1010134 <_start+20>    nop    \n"
-        "   0x1010138 <_start+24>    nop    \n"
-        "   0x101013c <_start+28>    nop    \n"
-        "   0x1010140 <_start+32>    nop    \n"
-        "   0x1010144 <_start+36>    nop    \n"
-        "   0x1010148 <_start+40>    nop    \n"
+        " ► 0x1010120 <_start>       nop   \n"
+        "   0x1010124 <_start+4>     nop   \n"
+        "   0x1010128 <_start+8>     nop   \n"
+        "   0x101012c <_start+12>    nop   \n"
+        "   0x1010130 <_start+16>    nop   \n"
+        "   0x1010134 <_start+20>    nop   \n"
+        "   0x1010138 <_start+24>    nop   \n"
+        "   0x101013c <_start+28>    nop   \n"
+        "   0x1010140 <_start+32>    nop   \n"
+        "   0x1010144 <_start+36>    nop   \n"
+        "   0x1010148 <_start+40>    nop   \n"
         "────────────────────────────────────────────────────────────────────────────────\n"
     )
 
@@ -880,7 +882,7 @@ def test_aarch64_reference(qemu_start_binary):
 
     # verify call argument are enriched
     gdb.execute("stepuntilasm bl")
-    assembly = gdb.execute("nearpc", to_string=True)
+    assembly = gdb.execute("emulate", to_string=True)
     assert "'Not enough args'" in assembly
 
     gdb.execute("argv", to_string=True)
@@ -917,7 +919,7 @@ def test_memory_read_error_handling(qemu_assembly_run):
     try:
         pwndbg.dbg.selected_inferior().read_memory(stack_end_addr - 0xFE, 0xFF, partial=False)
         assert False, "Expected Error due to inaccessible memory address."
-    except pwndbg.dbg_mod.Error:
+    except pwndbg.dbg_mod.DebuggerError:
         pass
 
     result = pwndbg.dbg.selected_inferior().read_memory(stack_end_addr - 0xFF, 0xFF, partial=True)
@@ -932,8 +934,43 @@ def test_memory_read_error_handling(qemu_assembly_run):
     result = pwndbg.dbg.selected_inferior().read_memory(stack_end_addr - 0x1, 0xFF, partial=True)
     assert len(result) == 0x1, f"Expected 0x1 byte, but got {len(result)}"
 
-    try:
-        pwndbg.dbg.selected_inferior().read_memory(stack_end_addr - 0x0, 0xFF, partial=True)
-        assert False, "Expected Error due to inaccessible memory address."
-    except pwndbg.dbg_mod.Error:
-        pass
+    # make sure there is no exception when partial=True
+    result = pwndbg.dbg.selected_inferior().read_memory(stack_end_addr - 0x0, 0xFF, partial=True)
+    assert len(result) == 0
+
+
+AARCH64_CANARY = f"""
+{AARCH64_PREAMBLE}
+    adrp x0, __stack_chk_guard
+    ldr x0, [x0, :lo12:__stack_chk_guard]
+    str x0, [sp, #-16]!
+    nop
+check:
+    nop
+{AARCH64_GRACEFUL_EXIT}
+
+.data
+.balign 8
+.globl __stack_chk_guard
+__stack_chk_guard:
+    .quad 0x1122334455667700
+"""
+
+
+def test_aarch64_canary(qemu_assembly_run: Callable[[str, str], None]) -> None:
+    """
+    On aarch64 the canary lives in the global __stack_chk_guard, not in TLS.
+    """
+    qemu_assembly_run(AARCH64_CANARY, "aarch64")
+
+    gdb.execute("b check")
+    gdb.execute("c")
+
+    guard_addr = pwndbg.aglib.symbol.lookup_symbol_addr("__stack_chk_guard")
+    assert guard_addr is not None
+    assert pwndbg.aglib.memory.read_pointer_width(guard_addr) == 0x1122334455667700
+
+    out = pwndbg.color.strip(gdb.execute("canary", to_string=True))
+    assert f"__stack_chk_guard @ {guard_addr:#x}" in out
+    assert "Canary     = 0x1122334455667700" in out
+    assert "Found valid canary" in out

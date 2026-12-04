@@ -1,21 +1,22 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING
-from typing import Callable
-from typing import Dict
-from typing import List
 
-from capstone import *  # noqa: F403
-from capstone.mips import *  # noqa: F403
+from capstone6pwndbg import *  # noqa: F403
+from capstone6pwndbg.mips import *  # noqa: F403
 from typing_extensions import override
 
-import pwndbg.aglib.disasm.arch
-import pwndbg.color.memory as MemoryColor
+import pwndbg.aglib.disasm.assistant
+import pwndbg.color.memory as mem_color
+import pwndbg.dintegration
 import pwndbg.lib.disasm.helpers as bit_math
-from pwndbg.aglib.disasm.arch import register_assign
+from pwndbg.aglib.disasm.assistant import register_assign
 from pwndbg.aglib.disasm.instruction import FORWARD_JUMP_GROUP
+from pwndbg.aglib.disasm.instruction import EnhancedOperand
 from pwndbg.aglib.disasm.instruction import InstructionCondition
 from pwndbg.aglib.disasm.instruction import PwndbgInstruction
+from pwndbg.lib.arch import PWNDBG_SUPPORTED_ARCHITECTURES_TYPE
 
 # Emulator currently requires GDB, and we only use it here for type checking.
 if TYPE_CHECKING:
@@ -84,17 +85,17 @@ BRANCH_LIKELY_INSTRUCTIONS = {
     MIPS_INS_ALIAS_BEQZL,
 }
 
-CONDITION_RESOLVERS: Dict[int, Callable[[List[int]], bool]] = {
+CONDITION_RESOLVERS: dict[int, Callable[[list[int]], bool]] = {
     MIPS_INS_BEQZ: lambda ops: ops[0] == 0,
     MIPS_INS_BNEZ: lambda ops: ops[0] != 0,
     MIPS_INS_BEQ: lambda ops: ops[0] == ops[1],
     MIPS_INS_BNE: lambda ops: ops[0] != ops[1],
-    MIPS_INS_BGEZ: lambda ops: bit_math.to_signed(ops[0], pwndbg.aglib.arch.ptrsize * 8) >= 0,
-    MIPS_INS_BGEZAL: lambda ops: bit_math.to_signed(ops[0], pwndbg.aglib.arch.ptrsize * 8) >= 0,
-    MIPS_INS_BGTZ: lambda ops: bit_math.to_signed(ops[0], pwndbg.aglib.arch.ptrsize * 8) > 0,
-    MIPS_INS_BLEZ: lambda ops: bit_math.to_signed(ops[0], pwndbg.aglib.arch.ptrsize * 8) <= 0,
-    MIPS_INS_BLTZAL: lambda ops: bit_math.to_signed(ops[0], pwndbg.aglib.arch.ptrsize * 8) < 0,
-    MIPS_INS_BLTZ: lambda ops: bit_math.to_signed(ops[0], pwndbg.aglib.arch.ptrsize * 8) < 0,
+    MIPS_INS_BGEZ: lambda ops: bit_math.to_signed(ops[0], pwndbg.aglib.arch.ptrbits) >= 0,
+    MIPS_INS_BGEZAL: lambda ops: bit_math.to_signed(ops[0], pwndbg.aglib.arch.ptrbits) >= 0,
+    MIPS_INS_BGTZ: lambda ops: bit_math.to_signed(ops[0], pwndbg.aglib.arch.ptrbits) > 0,
+    MIPS_INS_BLEZ: lambda ops: bit_math.to_signed(ops[0], pwndbg.aglib.arch.ptrbits) <= 0,
+    MIPS_INS_BLTZAL: lambda ops: bit_math.to_signed(ops[0], pwndbg.aglib.arch.ptrbits) < 0,
+    MIPS_INS_BLTZ: lambda ops: bit_math.to_signed(ops[0], pwndbg.aglib.arch.ptrbits) < 0,
 }
 
 CONDITION_RESOLVERS[MIPS_INS_ALIAS_BEQZ] = CONDITION_RESOLVERS[MIPS_INS_BEQZ]
@@ -180,11 +181,11 @@ MIPS_BINARY_OPERATIONS = {
 
 
 # This class enhances 32-bit, 64-bit, and micro MIPS
-class MipsDisassemblyAssistant(pwndbg.aglib.disasm.arch.DisassemblyAssistant):
-    def __init__(self, architecture) -> None:
+class MipsDisassemblyAssistant(pwndbg.aglib.disasm.assistant.DisassemblyAssistant):
+    def __init__(self, architecture: PWNDBG_SUPPORTED_ARCHITECTURES_TYPE) -> None:
         super().__init__(architecture)
 
-        self.annotation_handlers: Dict[int, Callable[[PwndbgInstruction, Emulator], None]] = {
+        self.annotation_handlers: dict[int, Callable[[PwndbgInstruction, Emulator], None]] = {
             # MOVE
             MIPS_INS_MOVE: self._common_move_annotator,
             MIPS_INS_ALIAS_MOVE: self._common_move_annotator,
@@ -195,7 +196,7 @@ class MipsDisassemblyAssistant(pwndbg.aglib.disasm.arch.DisassemblyAssistant):
         }
 
     @override
-    def _set_annotation_string(self, instruction: PwndbgInstruction, emu: Emulator) -> None:
+    def _set_annotation_string(self, instruction: PwndbgInstruction, emu: Emulator | None) -> None:
         if instruction.id in MIPS_LOAD_INSTRUCTIONS:
             read_size = MIPS_LOAD_INSTRUCTIONS[instruction.id]
 
@@ -240,16 +241,25 @@ class MipsDisassemblyAssistant(pwndbg.aglib.disasm.arch.DisassemblyAssistant):
                 address = right.before_value << 16
 
             instruction.annotation = register_assign(
-                result_operand.str, MemoryColor.get_address_and_symbol(address)
+                result_operand.str,
+                mem_color.get_address_and_symbol(
+                    address, pwndbg.dintegration.manager.get_stack_var_dict_all()
+                ),
             )
 
     @override
-    def _condition(self, instruction: PwndbgInstruction, emu: Emulator) -> InstructionCondition:
-        if len(instruction.operands) == 0:
-            return InstructionCondition.UNDETERMINED
+    def _condition(
+        self, instruction: PwndbgInstruction, emu: Emulator | None
+    ) -> InstructionCondition:
+        condition_resolver = CONDITION_RESOLVERS.get(instruction.id)
+
+        if condition_resolver is None:
+            return InstructionCondition.UNCONDITIONAL
+
+        # Otherwise, we assume this is a conditional instruction
 
         # Not using list comprehension because they run in a separate scope in which super() does not exist
-        resolved_operands: List[int] = []
+        resolved_operands: list[int] = []
         for op in instruction.operands:
             resolved_operands.append(
                 super()._resolve_used_value(op.before_value, instruction, op, emu)
@@ -259,17 +269,14 @@ class MipsDisassemblyAssistant(pwndbg.aglib.disasm.arch.DisassemblyAssistant):
         if any(value is None for value in resolved_operands[:-1]):
             # Note the [:-1]. MIPS jump instructions have the target as the last operand
             # https://www.doc.ic.ac.uk/lab/secondyear/spim/node16.html
-            return InstructionCondition.UNDETERMINED
+            return InstructionCondition.UNDETERMINED_CONDITIONAL
 
-        conditional = CONDITION_RESOLVERS.get(instruction.id, lambda *a: None)(resolved_operands)
-
-        if conditional is None:
-            return InstructionCondition.UNDETERMINED
+        conditional = condition_resolver(resolved_operands)
 
         return InstructionCondition.TRUE if conditional else InstructionCondition.FALSE
 
     @override
-    def _resolve_target(self, instruction: PwndbgInstruction, emu: Emulator | None):
+    def _resolve_target(self, instruction: PwndbgInstruction, emu: Emulator | None) -> int | None:
         if bool(instruction.groups & FORWARD_JUMP_GROUP) and not bool(
             instruction.groups & BRANCH_WITHOUT_DELAY_SLOT_INSTRUCTIONS
         ):
@@ -281,8 +288,8 @@ class MipsDisassemblyAssistant(pwndbg.aglib.disasm.arch.DisassemblyAssistant):
     def _parse_memory(
         self,
         instruction: PwndbgInstruction,
-        op: pwndbg.aglib.disasm.arch.EnhancedOperand,
-        emu: Emulator,
+        op: EnhancedOperand,
+        emu: Emulator | None,
     ) -> int | None:
         """
         Parse the `MipsOpMem` Capstone object to determine the concrete memory address used.

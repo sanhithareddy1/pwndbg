@@ -25,29 +25,30 @@ jobs:
           pwndbg-lldb-cross-loong64-tarball,
         ]
     runs-on: ubuntu-24.04-arm  # aarch64-linux
-    timeout-minutes: 360
+    timeout-minutes: 60
+    permissions:
+      contents: write  # IMPORTANT: this permission is mandatory for github-release upload
     steps:
-    - uses: actions/checkout@c85c95e3d7251135ab7dc9ce3241c5835cc595a9  # @v3
-    - uses: cachix/install-nix-action@08dcb3a5e62fa31e2da3d490afc4176ef55ecd72  # @v30
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
       with:
         nix_path: nixpkgs=channel:nixos-unstable
 
     - name: build ${{ matrix.attribute }}
       run: nix build '.#${{ matrix.attribute }}' --accept-flake-config -o dist-tarball
 
-    - name: release
-      uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # @v1
-      with:
-        files: |
-          ./dist-tarball/*
-        draft: true
-        token: ${{ secrets.TOKEN }}
-
-    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # @v4
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: ${{ matrix.os }}_${{ matrix.attribute }}
         retention-days: 90
         path: ./dist-tarball/*
+
+    - name: release
+      uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+      with:
+        files: |
+          ./dist-tarball/*
+        draft: true
 
   releases-linux:
     strategy:
@@ -58,12 +59,12 @@ jobs:
           ubuntu-24.04-arm,  # aarch64-linux
         ]
         attribute: [
-          pwndbg-lldb-portable-tarball,
           pwndbg-gdb-portable-tarball,
           pwndbg-gdb-portable-rpm,
           pwndbg-gdb-portable-deb,
           pwndbg-gdb-portable-apk,
           pwndbg-gdb-portable-archlinux,
+          pwndbg-lldb-portable-tarball,
           pwndbg-lldb-portable-rpm,
           pwndbg-lldb-portable-deb,
           pwndbg-lldb-portable-apk,
@@ -71,35 +72,36 @@ jobs:
         ]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    permissions:
+      contents: write  # IMPORTANT: this permission is mandatory for github-release upload
     steps:
-    - uses: actions/checkout@c85c95e3d7251135ab7dc9ce3241c5835cc595a9  # @v3
-    - uses: cachix/install-nix-action@08dcb3a5e62fa31e2da3d490afc4176ef55ecd72  # @v30
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
       with:
         nix_path: nixpkgs=channel:nixos-unstable
 
     - name: build ${{ matrix.attribute }}
       run: nix build '.#${{ matrix.attribute }}' --accept-flake-config -o dist-tarball
 
-    - name: release
-      uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # @v1
-      with:
-        files: |
-          ./dist-tarball/*
-        draft: true
-        token: ${{ secrets.TOKEN }}
-
-    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # @v4
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: ${{ matrix.os }}_${{ matrix.attribute }}
         retention-days: 90
         path: ./dist-tarball/*
+
+    - name: release
+      uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+      with:
+        files: |
+          ./dist-tarball/*
+        draft: true
 
   releases-macos:
     strategy:
       fail-fast: false
       matrix:
         os: [
-          macos-13,  # x86_64-darwin
+          macos-15-intel,  # x86_64-darwin
           macos-15,  # aarch64-darwin
         ]
         attribute: [
@@ -107,26 +109,30 @@ jobs:
           pwndbg-gdb-portable-tarball,
         ]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 120
+    permissions:
+      contents: write  # IMPORTANT: this permission is mandatory for github-release upload
     steps:
-    - uses: actions/checkout@c85c95e3d7251135ab7dc9ce3241c5835cc595a9  # @v3
-    - uses: cachix/install-nix-action@08dcb3a5e62fa31e2da3d490afc4176ef55ecd72  # @v30
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
       with:
         nix_path: nixpkgs=channel:nixos-unstable
+        # Nix >= 2.36 ships no x86_64-darwin installer; 2.35.2 is the last one that does
+        install_url: ${{ matrix.os == 'macos-15-intel' && 'https://releases.nixos.org/nix/nix-2.35.2/install' || '' }}
+        install_sha256: ${{ matrix.os == 'macos-15-intel' && '9adda97297d9e8ab360df95c729eabff4f4f93d6db091953c3a68f29e3fb130c' || '' }}
 
     - name: build ${{ matrix.attribute }}
       run: nix build '.#${{ matrix.attribute }}' --accept-flake-config -o dist-tarball
 
-    - name: release
-      uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # @v1
-      with:
-        files: |
-          ./dist-tarball/*
-        draft: true
-        token: ${{ secrets.TOKEN }}
-
-    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # @v4
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: ${{ matrix.os }}_${{ matrix.attribute }}
         retention-days: 90
         path: ./dist-tarball/*
+
+    - name: release
+      uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+      with:
+        files: |
+          ./dist-tarball/*
+        draft: true

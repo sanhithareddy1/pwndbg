@@ -7,19 +7,19 @@ binaries do things to remap the stack (e.g. pwnies' postit).
 
 from __future__ import annotations
 
-from typing import Dict
-from typing import List
+from collections.abc import Iterator
 
 import pwndbg
+import pwndbg.aglib
 import pwndbg.aglib.elf
 import pwndbg.aglib.memory
-import pwndbg.aglib.regs
+import pwndbg.aglib.symbol
 import pwndbg.aglib.vmmap
 import pwndbg.aglib.vmmap_custom
-import pwndbg.color.message as M
 import pwndbg.lib.cache
 import pwndbg.lib.config
 import pwndbg.lib.memory
+from pwndbg.color import message
 
 auto_explore = pwndbg.config.add_param(
     "auto-explore-stack",
@@ -54,7 +54,7 @@ def find_upper_stack_boundary(stack_ptr: int, max_pages: int = 1024) -> int:
 
 
 @pwndbg.lib.cache.cache_until("stop")
-def get() -> Dict[int, pwndbg.lib.memory.Page]:
+def get() -> dict[int, pwndbg.lib.memory.Page]:
     """
     For each running thread, return the known address range for its stack
     Returns a dict which should never be modified (since its cached)
@@ -90,8 +90,8 @@ def is_executable() -> bool:
     return True
 
 
-def _fetch_via_vmmap() -> Dict[int, pwndbg.lib.memory.Page]:
-    stacks: Dict[int, pwndbg.lib.memory.Page] = {}
+def _fetch_via_vmmap() -> dict[int, pwndbg.lib.memory.Page]:
+    stacks: dict[int, pwndbg.lib.memory.Page] = {}
 
     pages = pwndbg.aglib.vmmap.get()
 
@@ -114,7 +114,7 @@ def _fetch_via_vmmap() -> Dict[int, pwndbg.lib.memory.Page]:
     return stacks
 
 
-def _fetch_via_exploration() -> Dict[int, pwndbg.lib.memory.Page]:
+def _fetch_via_exploration() -> dict[int, pwndbg.lib.memory.Page]:
     """
     TODO/FIXME: This exploration is not great since it now hits on each stop
     (based on how this function is used). Ideally, explored stacks should be
@@ -130,7 +130,7 @@ def _fetch_via_exploration() -> Dict[int, pwndbg.lib.memory.Page]:
     """
     if auto_explore.value == "warn":
         print(
-            M.warn(
+            message.warn(
                 "Warning: All methods to detect STACK have failed.\n"
                 "You can explore STACK using exploration, but it may be very slow.\n"
                 "To explicitly explore, use the command: `stack-explore`\n"
@@ -138,7 +138,7 @@ def _fetch_via_exploration() -> Dict[int, pwndbg.lib.memory.Page]:
             )
         )
         return {}
-    elif auto_explore.value == "no":
+    if auto_explore.value == "no":
         return {}
 
     thread_sp = []
@@ -156,7 +156,8 @@ def _fetch_via_exploration() -> Dict[int, pwndbg.lib.memory.Page]:
     # This helps prevent scanning the same page multiple times.
     thread_sp.sort(key=lambda t: t[0])
 
-    stacks: Dict[int, pwndbg.lib.memory.Page] = {}
+    ptrsize: int = pwndbg.aglib.arch.ptrsize
+    stacks: dict[int, pwndbg.lib.memory.Page] = {}
     for sp, thread_idx in thread_sp:
         start = pwndbg.lib.memory.page_align(sp) - pwndbg.lib.memory.PAGE_SIZE
 
@@ -168,7 +169,12 @@ def _fetch_via_exploration() -> Dict[int, pwndbg.lib.memory.Page]:
 
         stop = find_upper_stack_boundary(sp)
         page = pwndbg.lib.memory.Page(
-            start, stop - start, 6 if not is_executable() else 7, 0, f"[stack:{thread_idx}]"
+            start,
+            stop - start,
+            6 if not is_executable() else 7,
+            0,
+            ptrsize,
+            f"[stack:{thread_idx}]",
         )
         stacks[thread_idx] = page
         pwndbg.aglib.vmmap_custom.add_custom_page(page)
@@ -176,16 +182,59 @@ def _fetch_via_exploration() -> Dict[int, pwndbg.lib.memory.Page]:
     return stacks
 
 
-def callstack() -> List[int]:
+def callstack_iter() -> Iterator[int]:
     """
-    Return the address of the return address for the current frame.
+    Yield the program counter of each frame of the current call stack, starting
+    at the innermost (selected) frame and walking towards the outermost one.
+
+    Frames whose program counter is not readable memory are skipped.
+
+    Prefer this over `callstack()` when the whole call stack is not needed, as
+    frames are only walked as they are consumed.
     """
     frame = pwndbg.dbg.selected_frame()
-    addresses = []
     while frame:
         addr = frame.pc()
         if pwndbg.aglib.memory.is_readable_address(addr):
-            addresses.append(addr)
+            yield addr
         frame = frame.parent()
 
-    return addresses
+
+def callstack_symbols_iter() -> Iterator[tuple[int, str | None]]:
+    """
+    Same as `callstack_iter()`, but yield `(program counter, symbol)` pairs.
+
+    The symbol is `None` when the address cannot be resolved to one.
+    """
+    for addr in callstack_iter():
+        yield addr, pwndbg.aglib.symbol.resolve_addr(addr)
+
+
+def callstack() -> list[int]:
+    """
+    Return the program counter of each frame of the current call stack, starting
+    at the innermost (selected) frame and walking towards the outermost one.
+
+    Frames whose program counter is not readable memory are skipped.
+    """
+    return list(callstack_iter())
+
+
+@pwndbg.lib.cache.cache_until("stop", "start")
+def get_stack_var_name(address: int) -> str | None:
+    """
+    Get the name of the stack variable covering the given address.
+
+    Returns the variable name with optional offset (e.g., "buf+0x8") if the address
+    is within a variable but not at its start. Returns None if no variable is found.
+    """
+    frame = pwndbg.dbg.selected_frame()
+    if frame is None:
+        return None
+
+    for start, end, name in frame.stack_variables():
+        if start <= address < end:
+            offset = address - start
+            return name if offset == 0 else f"{name}+{offset:#x}"
+
+    return None

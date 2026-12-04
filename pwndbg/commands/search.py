@@ -5,24 +5,25 @@ import binascii
 import codecs
 import os
 import struct
-from typing import Set
 
 import pwndbg
-import pwndbg.aglib.arch
+import pwndbg.aglib
 import pwndbg.aglib.asm
-import pwndbg.aglib.disasm.disassembly
+import pwndbg.aglib.memory
+import pwndbg.aglib.search
 import pwndbg.aglib.vmmap
-import pwndbg.color.memory as M
+import pwndbg.color.memory as mem_color
 import pwndbg.commands
 import pwndbg.enhance
-import pwndbg.search
+import pwndbg.lib.memory
 from pwndbg.color import message
+from pwndbg.commands import AddrRange
 from pwndbg.commands import CommandCategory
 
 if pwndbg.dbg.is_gdblib_available():
     import gdb
 
-saved: Set[int] = set()
+saved: set[int] = set()
 
 
 def print_search_hit(address: int) -> None:
@@ -42,10 +43,43 @@ def print_search_hit(address: int) -> None:
 
     region = region.ljust(15)
 
-    region = M.get(address, region)
-    addr = M.get(address)
+    region = mem_color.get(address, region)
+    addr = mem_color.get(address)
     display = pwndbg.enhance.enhance(address)
     print(region, addr, display)
+
+
+def clip_pages_to_selection(
+    pages: list[pwndbg.lib.memory.Page], ranges: list[AddrRange]
+) -> list[pwndbg.lib.memory.Page]:
+    """
+    Cut `pages` down to the parts of them covered by `ranges`.
+    """
+    clipped = []
+
+    for page in pages:
+        for rng in ranges:
+            start = max(page.start, rng.begin)
+            end = min(page.end, rng.end)
+
+            if start >= end:
+                continue
+
+            clipped.append(
+                pwndbg.lib.memory.Page(
+                    start,
+                    end - start,
+                    page.flags,
+                    page.offset + (start - page.start),
+                    page.arch_ptrsize,
+                    page.objfile,
+                    page.in_darwin_shared_cache,
+                    page.protection_key,
+                    page.vm_flags,
+                )
+            )
+
+    return clipped
 
 
 auto_save = pwndbg.config.add_param(
@@ -128,29 +162,32 @@ parser.add_argument(
     "-s",
     "--step",
     default=None,
-    type=str,
+    type=int,
     help="Step search address forward to next alignment after each hit (ex: 0x1000)",
 )
 parser.add_argument(
     "-l",
     "--limit",
     default=None,
-    type=str,
+    type=int,
     help="Max results before quitting the search. Differs from --trunc-out in that it will not save all search results before quitting",
 )
 parser.add_argument(
-    "-a", "--aligned", default=None, type=str, help="Result must be aligned to this byte boundary"
+    "-a", "--aligned", default=None, type=int, help="Result must be aligned to this byte boundary"
 )
 parser.add_argument("value", type=str, help="Value to search for")
 parser.add_argument(
-    "mapping_name", type=str, nargs="?", default=None, help="Mapping to search [e.g. libc]"
+    "mapping",
+    type=pwndbg.commands.parse_address_range,
+    nargs="?",
+    default=None,
+    help='Mapping name (as shown in vmmap), an explicit "begin:end" address range, or "any"/"*" for all mappings.',
 )
 parser.add_argument(
     "--save",
     action="store_true",
     default=None,
-    help="Save results for further searches with --next. Default comes from config %r"
-    % auto_save.name,
+    help=f"Save results for further searches with --next. Default comes from config {auto_save.name!r}",
 )
 parser.add_argument(
     "--no-save", action="store_false", default=None, dest="save", help="Invert --save"
@@ -169,22 +206,37 @@ parser.add_argument(
 )
 
 
-@pwndbg.commands.Command(parser, category=CommandCategory.MEMORY)
+@pwndbg.commands.Command(
+    parser,
+    category=CommandCategory.MEMORY,
+    examples="""
+>search -t string /bin/sh
+    Search every mapping for a null-terminated string.
+>search -p 0x4141414141414141 stack
+    Search the stack for a pointer-width integer.
+>search -4 0xdeadbeef libc
+    Search libc for a 4-byte integer.
+>search -p 0xdeadbeefcafebabe 0x7ffff7c24000:0x7ffff7d9f000
+    Search an explicit address range for a 4-byte integer.
+>search --asm "leave" chal
+    Find a leave instruction in the binary.
+""",
+)
 @pwndbg.commands.OnlyWhenRunning
 def search(
-    type,
-    asmbp,
-    hex,
-    executable,
-    writable,
-    step,
-    limit,
-    aligned,
-    value,
-    mapping_name,
-    save,
-    next,
-    trunc_out,
+    type: str,
+    asmbp: bool,
+    hex: bool,
+    executable: bool,
+    writable: bool,
+    value: str,
+    next: bool,
+    trunc_out: bool,
+    limit: int | None = None,
+    aligned: int | None = None,
+    step: int | None = None,
+    mapping: list[AddrRange] | None = None,
+    save: bool | None = None,
 ) -> None:
     global saved
     if next and not saved:
@@ -206,23 +258,19 @@ def search(
 
     if hex:
         try:
-            value = codecs.decode(value, "hex")
+            value_bytes: bytes = codecs.decode(value, "hex")
         except binascii.Error as e:
             print(f"invalid input for type hex: {e}")
             return
 
-    if step:
-        step = pwndbg.commands.fix_int(step)
-
-    if aligned:
-        aligned = pwndbg.commands.fix_int(aligned)
-
-    if limit:
-        limit = pwndbg.commands.fix_int(limit)
     # Convert to an integer if needed, and pack to bytes
-    if type not in ("string", "bytes", "asm"):
-        value = pwndbg.commands.fix_int(value)
-        value &= pwndbg.aglib.arch.ptrmask
+    elif type not in ("string", "bytes", "asm"):
+        try:
+            value_int = pwndbg.commands.parse_command_argument_to_int(value)
+        except argparse.ArgumentTypeError as e:
+            print(f"search: error: {e}")
+            return
+
         fmt = {"little": "<", "big": ">"}[pwndbg.aglib.arch.endian] + {
             "byte": "B",
             "short": "H",
@@ -230,22 +278,25 @@ def search(
             "dword": "L",
             "qword": "Q",
         }[type]
+        # Use the signed format so negative values like -1 work for every width
+        if value_int < 0:
+            fmt = fmt.lower()
 
         try:
-            value = struct.pack(fmt, value)
+            value_bytes = struct.pack(fmt, value_int)
         except struct.error as e:
             print(f"invalid input for type {type}: {e}")
             return
 
     # Null-terminate strings
     elif type == "string":
-        value = value.encode()
-        value += b"\x00"
+        value_bytes = value.encode()
+        value_bytes += b"\x00"
 
     elif type == "asm" or asmbp:
-        value = pwndbg.aglib.asm.asm(value)
+        value_bytes = pwndbg.aglib.asm.asm(value)
 
-    # `pwndbg.search.search` expects a `bytes` object for its pattern. Convert the string pattern we
+    # `pwndbg.aglib.search.search` expects a `bytes` object for its pattern. Convert the string pattern we
     # were given to a bytes object by encoding it as an UTF-8 byte sequence. This matches the behavior
     # we previously got by calling `gdb.Inferior.search_memory` with an `str`, since right about GDB
     # version 7.x or 8.x[1], as it uses a `Py_buffer` object populated with an `'s*'` pattern, which
@@ -254,9 +305,10 @@ def search(
     # [1]: https://sourceware.org/git/?p=binutils-gdb.git;a=blame;f=gdb/python/py-inferior.c;h=a1042ee72ac733091f7572bc04b072546d3c1519;hb=23c84db5b3cb4e8a0d555c76e1a0ab56dc8355f3
     # [2]: https://docs.python.org/3.1/c-api/arg.html#strings-and-buffers
 
-    elif type == "bytes" and not hex:
+    else:
+        assert type == "bytes"
         try:
-            value = value.encode("utf-8")
+            value_bytes = value.encode("utf-8")
         except UnicodeError as what:
             print(
                 message.error(
@@ -265,35 +317,37 @@ def search(
             )
             return
 
-    # Find the mappings that we're looking for
-    mappings = pwndbg.aglib.vmmap.get()
+    # we search all pages by default
+    mappings: list[pwndbg.lib.memory.Page] = list(pwndbg.aglib.vmmap.get())
 
-    if mapping_name:
-        mappings = [m for m in mappings if mapping_name in m.objfile]
+    if mapping is not None:
+        # unless the user provided a selector
+        mappings = clip_pages_to_selection(mappings, mapping)
 
     if not mappings:
-        print(message.error("Could not find mapping %r" % mapping_name))
+        print(message.error("Could not find any mapped memory to search"))
         return
 
     # Output appropriate messages based on the detected search type for better clarity
     if is_pointer:
-        print("Searching for a pointer-width integer: " + repr(value))
-    elif type == "word" or type == "short":
-        print("Searching for a 2-byte integer: " + repr(value))
+        print("Searching for a pointer-width integer: " + repr(value_bytes))
+    elif type in {"word", "short"}:
+        print("Searching for a 2-byte integer: " + repr(value_bytes))
     elif type == "dword":
-        print("Searching for a 4-byte integer: " + repr(value))
+        print("Searching for a 4-byte integer: " + repr(value_bytes))
     elif type == "qword":
-        print("Searching for an 8-byte integer: " + repr(value))
+        print("Searching for an 8-byte integer: " + repr(value_bytes))
     elif type == "string":
-        print("Searching for string: " + repr(value))
+        print("Searching for string: " + repr(value_bytes))
     # If next is passed, only perform a manual search over previously saved addresses
     elif type == "asm" or asmbp:
-        print("Searching for instruction (assembled value): " + repr(value))
+        print("Searching for instruction (assembled value): " + repr(value_bytes))
     else:
-        print("Searching for byte: " + repr(value))
+        print("Searching for byte: " + repr(value_bytes))
 
     if next:
-        val_len = len(value)
+        # FIXME[lint]: what? how can it be unbound?
+        val_len = len(value_bytes)
         new_saved = set()
 
         i = 0
@@ -302,13 +356,13 @@ def search(
                 val = pwndbg.aglib.memory.read(addr, val_len)
             except Exception:
                 continue
-            if val == value:
+            if val == value_bytes:
                 new_saved.add(addr)
                 if not trunc_out or i < 20:
                     print_search_hit(addr)
                 i += 1
 
-        print("Search found %d items" % i)
+        print(f"Search found {i} items")
         saved = new_saved
         return
 
@@ -317,22 +371,23 @@ def search(
         saved = set()
 
     # Perform the search
-    i = 0
-    for address in pwndbg.search.search(
-        value,
-        mappings=mappings,
-        executable=executable,
-        writable=writable,
-        step=step,
-        aligned=aligned,
-        limit=limit,
+    for i, address in enumerate(
+        pwndbg.aglib.search.search(
+            value_bytes,
+            mappings=mappings,
+            executable=executable,
+            writable=writable,
+            step=step,
+            aligned=aligned,
+            limit=limit,
+        )
     ):
         if save:
             saved.add(address)
         if asmbp:
             if pwndbg.dbg.is_gdblib_available():
                 # set breakpoint on the instruction
-                gdb.Breakpoint("*%#x" % address, temporary=False)
+                gdb.Breakpoint(f"*{address:#x}", temporary=False)
             else:
                 print(
                     f"Breakpoints are not supported outside of GDB yet, would be set at {address:#x}"
@@ -340,4 +395,3 @@ def search(
 
         if not trunc_out or i < 20:
             print_search_hit(address)
-        i += 1

@@ -22,18 +22,13 @@ osx() {
 
 install_apt() {
     sudo apt-get update || true
-    sudo apt-get install -y git gdb gdbserver python3-dev python3-venv python3-setuptools libglib2.0-dev libc6-dbg curl
-
-    if uname -m | grep -q x86_64; then
-        sudo dpkg --add-architecture i386 || true
-        sudo apt-get update || true
-        sudo apt-get install -y libc6-dbg:i386 libgcc-s1:i386 || true
-    fi
+    sudo apt-get install -y git gdb gdbserver python3-dev python3-venv python3-setuptools
+    sudo apt-get install -y libc6-dbg
 }
 
 install_dnf() {
     sudo dnf update || true
-    sudo dnf -y install gdb gdb-gdbserver python-devel python3-devel glib2-devel make curl
+    sudo dnf -y install git gdb gdb-gdbserver python3-devel gcc g++ make patch ncurses-devel
     sudo dnf -y debuginfo-install glibc
 }
 
@@ -79,13 +74,7 @@ install_pacman() {
     if [[ "$answer" == "y" ]]; then
         sudo pacman -Syu || true
     fi
-    sudo pacman -S --noconfirm --needed git gdb python which debuginfod curl
-    if [ -z "$UPDATE_MODE" ]; then
-        if ! grep -qs "^set debuginfod enabled on" ~/.gdbinit; then
-            echo "set debuginfod enabled on" >> ~/.gdbinit
-            echo "[*] Added 'set debuginfod enabled on' to ~/.gdbinit"
-        fi
-    fi
+    sudo pacman -S --noconfirm --needed git gdb python which debuginfod curl gcc make patch
 }
 
 install_freebsd() {
@@ -199,10 +188,11 @@ if [ ! -x "$PYTHON" ]; then
     exit 1
 fi
 
-# Check python version supported: <3.10, 3.99>
-is_supported=$(echo "$PYVER" | grep -E '3\.(10|11|12|13|14|15|16|17|18|19|[2-9][0-9])' || true)
+# Check python version supported: <3.11, 3.99>
+is_supported=$(echo "$PYVER" | grep -E '3\.(11|12|13|14|15|16|17|18|19|[2-9][0-9])' || true)
 if [[ -z "$is_supported" ]]; then
     echo "Your system has unsupported python version. Please use older pwndbg release:"
+    echo "'git checkout 2026.10.28' - python3.10"
     echo "'git checkout 2024.08.29' - python3.8, python3.9"
     echo "'git checkout 2023.07.17' - python3.6, python3.7"
     exit 4
@@ -219,8 +209,13 @@ source ${PWNDBG_VENV_PATH}/bin/activate
 pip install uv
 
 # Install dependencies
+# No need to install vendored GDB / LLDB since they won't be used
+# with this setup.
 echo "Installing dependencies.."
-uv sync --extra gdb --extra lldb --quiet
+# Build pwndbg without isolation (using the pre-installed build backend) so this
+# works offline; scoped here so other `uv sync` calls (docs, lint) keep isolation.
+uv sync --no-install-project --group build
+uv sync --no-build-isolation-package pwndbg
 
 if [ -z "$UPDATE_MODE" ]; then
     if grep -qs '^[^#]*source.*pwndbg/gdbinit.py' ~/.gdbinit; then
@@ -230,6 +225,7 @@ if [ -z "$UPDATE_MODE" ]; then
         echo "source $PWD/gdbinit.py" >> ~/.gdbinit
         echo "[*] Added 'source $PWD/gdbinit.py' to ~/.gdbinit so that Pwndbg will be loaded on every launch of GDB."
     fi
-    echo "Please set the PWNDBG_NO_AUTOUPDATE environment variable to any value"
-    echo "to disable the automatic updating of dependencies when Pwndbg is loaded."
 fi
+
+echo "Set the PWNDBG_NO_AUTOUPDATE environment variable to any value"
+echo "to disable the automatic updating of dependencies when Pwndbg is loaded."

@@ -3,15 +3,15 @@ from __future__ import annotations
 import argparse
 import signal
 import string
-from typing import Optional
 
 from pwnlib.util.cyclic import cyclic
 from pwnlib.util.cyclic import cyclic_find
 
-import pwndbg.aglib.arch
+import pwndbg.aglib
 import pwndbg.aglib.memory
 import pwndbg.aglib.proc
 import pwndbg.commands
+import pwndbg.dbg_mod
 import pwndbg.lib.regs
 from pwndbg.color import message
 from pwndbg.commands import CommandCategory
@@ -20,11 +20,9 @@ from pwndbg.commands import CommandCategory
 class TimeoutException(Exception):
     """Custom exception for signal-based timeouts."""
 
-    pass
-
 
 def detect_register_patterns(alphabet, length, timeout) -> None:
-    if not pwndbg.aglib.proc.alive:
+    if not pwndbg.aglib.proc.alive():
         print(message.error("Error: Process is not running."))
         return
 
@@ -37,12 +35,11 @@ def detect_register_patterns(alphabet, length, timeout) -> None:
 
     original_handler = signal.signal(signal.SIGALRM, alarm_handler)
 
-    current_arch_name = pwndbg.aglib.arch.name
-    register_set = pwndbg.lib.regs.reg_sets[current_arch_name]
+    register_set = pwndbg.aglib.arch.reg_set
     all_register_names = register_set.all
 
     for reg_name in all_register_names:
-        value = pwndbg.aglib.regs[reg_name]
+        value = pwndbg.aglib.regs.read_reg(reg_name)
         if value is None:
             continue
 
@@ -100,8 +97,9 @@ parser.add_argument(
     "-n",
     "--length",
     metavar="length",
+    default=4,
     type=int,
-    help="Size of the unique subsequences (defaults to the pointer size for the current arch)",
+    help="Size of the unique subsequences",
 )
 
 parser.add_argument(
@@ -121,8 +119,8 @@ group.add_argument(
     "--lookup",
     dest="lookup",
     metavar="lookup_value",
-    type=str,
-    help="Do a lookup instead of printing the sequence (accepts constant values as well as expressions)",
+    type=pwndbg.commands.parse_command_argument_to_int_or_str,
+    help="Do a lookup instead of printing the sequence",
 )
 
 group.add_argument(
@@ -148,45 +146,58 @@ parser.add_argument(
 )
 
 
-@pwndbg.commands.Command(parser, command_name="cyclic", category=CommandCategory.MISC)
+@pwndbg.commands.Command(
+    parser,
+    command_name="cyclic",
+    category=CommandCategory.MISC,
+    notes="If you want to write the cyclic pattern to memory, use the `spray` command!",
+)
 def cyclic_cmd(
-    alphabet, length: Optional[int], lookup, detect, count=100, filename="", timeout=2
+    lookup: str | int | None,
+    detect: bool = True,
+    alphabet: bytes = string.ascii_lowercase.encode(),
+    length: int = 4,
+    count: int = 100,
+    filename: str = "",
+    timeout: int = 2,
 ) -> None:
-    if length is None:
-        length = pwndbg.aglib.arch.ptrsize
-
     if detect:
         detect_register_patterns(alphabet, length, timeout)
         return
 
-    if lookup:
-        lookup = pwndbg.commands.fix(lookup, sloppy=True)
-
+    if lookup is not None:
         if isinstance(lookup, (pwndbg.dbg_mod.Value, int)):
-            lookup = int(lookup).to_bytes(length, pwndbg.aglib.arch.endian)
+            try:
+                lookup_bytes = int(lookup).to_bytes(length, pwndbg.aglib.arch.endian)
+            except OverflowError:
+                lookup_bytes = int(lookup).to_bytes(
+                    pwndbg.aglib.arch.ptrsize, pwndbg.aglib.arch.endian
+                )
+                lookup_bytes = lookup_bytes[:length]
         elif isinstance(lookup, str):
-            lookup = bytes(lookup, "utf-8")
+            lookup_bytes = bytes(lookup, "utf-8")
+            lookup_bytes = lookup_bytes[:length]
 
-        if len(lookup) != length:
+        if len(lookup_bytes) != length:
             print(
                 message.error(
-                    f"Lookup pattern must be {length} bytes (use `-n <length>` to lookup pattern of different length)"
+                    f"Lookup pattern must be at least {length} bytes (use `-n <length>` to lookup pattern of different length)"
                 )
             )
             return
 
-        hexstr = "0x" + lookup.hex()
+        hexstr = "0x" + lookup_bytes.hex()
         print(
             message.notice(
-                f"Finding cyclic pattern of {length} bytes: {str(lookup)} (hex: {hexstr})"
+                f"Finding cyclic pattern of {length} bytes: {str(lookup_bytes)} (hex: {hexstr})"
             )
         )
 
-        if any(c not in alphabet for c in lookup):
+        if any(c not in alphabet for c in lookup_bytes):
             print(message.error("Pattern contains characters not present in the alphabet"))
             return
 
-        offset = cyclic_find(lookup, alphabet, length)
+        offset = cyclic_find(lookup_bytes, alphabet, length)
 
         if offset == -1:
             print(message.error("Given lookup pattern does not exist in the sequence"))

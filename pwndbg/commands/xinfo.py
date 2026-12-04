@@ -2,27 +2,29 @@ from __future__ import annotations
 
 import argparse
 
+from elftools.common.exceptions import ELFError
+
 import pwndbg
-import pwndbg.aglib.arch
-import pwndbg.aglib.memory
-import pwndbg.aglib.regs
+import pwndbg.aglib
+import pwndbg.aglib.elf
+import pwndbg.aglib.search
 import pwndbg.aglib.stack
 import pwndbg.aglib.vmmap
-import pwndbg.color.memory as M
+import pwndbg.color.memory as mem_color
 import pwndbg.commands
-import pwndbg.wrappers
+import pwndbg.commands.canary
 from pwndbg.commands import CommandCategory
 from pwndbg.lib.memory import Page
 
 parser = argparse.ArgumentParser(
     description="Shows offsets of the specified address from various useful locations."
 )
-parser.add_argument("address", nargs="?", default="$pc", help="Address to inspect")
+parser.add_argument("address", nargs="?", default="$pc", help="Address to inspect", type=int)
 
 
 def print_line(name, addr, first, second, op, width=20) -> None:
     print(
-        f"{name.rjust(width)} {M.get(addr)} = {M.get(first) if not isinstance(first, str) else first.ljust(len(hex(addr).rstrip('L')))} {op} {second:#x}"
+        f"{name.rjust(width)} {mem_color.get(addr)} = {mem_color.get(first) if not isinstance(first, str) else first.ljust(len(hex(addr).rstrip('L')))} {op} {second:#x}"
     )
 
 
@@ -31,7 +33,7 @@ def xinfo_stack(page: Page, addr: int) -> None:
     # well as offsets to current stack and base pointer (if used by debuggee)
 
     sp = pwndbg.aglib.regs.sp
-    frame = pwndbg.aglib.regs[pwndbg.aglib.regs.frame]
+    frame = pwndbg.aglib.regs.read_reg(pwndbg.aglib.regs.frame)
     frame_mapping = pwndbg.aglib.vmmap.find(frame)
 
     print_line("Stack Top", addr, page.vaddr, addr - page.vaddr, "+")
@@ -41,11 +43,11 @@ def xinfo_stack(page: Page, addr: int) -> None:
     if frame_mapping and page.vaddr == frame_mapping.vaddr:
         print_line("Frame Pointer", addr, frame, frame - addr, "-")
 
-    canary_value = pwndbg.commands.canary.canary_value()[0]
+    canary_value = pwndbg.commands.canary.canary_value()
 
     if canary_value is not None:
         all_canaries = list(
-            pwndbg.search.search(
+            pwndbg.aglib.search.search(
                 pwndbg.aglib.arch.pack(canary_value), mappings=pwndbg.aglib.stack.get().values()
             )
         )
@@ -71,11 +73,14 @@ def xinfo_mmap_file(page: Page, addr: int) -> None:
     print_line("File (Base)", addr, region_start, rva, "+")
 
     # find possible LOAD segments that designate memory and file backings
-    containing_loads = [
-        seg
-        for seg in pwndbg.aglib.elf.get_containing_segments(file_name, region_start, addr)
-        if seg["p_type"] == "PT_LOAD"
-    ]
+    try:
+        containing_loads = [
+            seg
+            for seg in pwndbg.aglib.elf.get_containing_segments(file_name, region_start, addr)
+            if seg["p_type"] == "PT_LOAD"
+        ]
+    except (OSError, ELFError):
+        containing_loads = []
 
     for segment in containing_loads:
         if segment["p_type"] == "PT_LOAD" and addr < segment["x_vaddr_mem_end"]:
@@ -89,9 +94,14 @@ def xinfo_mmap_file(page: Page, addr: int) -> None:
             print_line("File (Disk)", addr, file_name, file_offset, "+")
             break
     else:
-        print(f"{'File (Disk)'.rjust(20)} {M.get(addr)} = [not file backed]")
+        print(f"{'File (Disk)'.rjust(20)} {mem_color.get(addr)} = [not file backed]")
 
-    containing_sections = pwndbg.aglib.elf.get_containing_sections(file_name, region_start, addr)
+    try:
+        containing_sections = pwndbg.aglib.elf.get_containing_sections(
+            file_name, region_start, addr
+        )
+    except (OSError, ELFError):
+        containing_sections = []
     if len(containing_sections) > 0:
         print("\n Containing ELF sections:")
         for sec in containing_sections:
@@ -105,30 +115,26 @@ def xinfo_default(page: Page, addr: int) -> None:
 
 @pwndbg.commands.Command(parser, category=CommandCategory.MEMORY)
 @pwndbg.commands.OnlyWhenRunning
-def xinfo(address=None) -> None:
-    address = address.cast(
-        pwndbg.aglib.typeinfo.pvoid
-    )  # Fixes issues with function ptrs (xinfo malloc)
-    addr = int(address)
-    addr &= pwndbg.aglib.arch.ptrmask
+def xinfo(address: int) -> None:
+    address &= pwndbg.aglib.arch.ptrmask
 
-    page = pwndbg.aglib.vmmap.find(addr)
+    page = pwndbg.aglib.vmmap.find(address)
 
     if page is None:
-        print(f"\n  Virtual address {addr:#x} is not mapped.")
+        print(f"\n  Virtual address {address:#x} is not mapped.")
         return
 
-    print(f"Extended information for virtual address {M.get(addr)}:")
+    print(f"Extended information for virtual address {mem_color.get(address)}:")
 
     print("\n  Containing mapping:")
-    print(M.get(address, text=str(page)))
+    print(mem_color.get(address, text=str(page)))
 
     print("\n  Offset information:")
 
     if page.is_stack:
-        xinfo_stack(page, addr)
+        xinfo_stack(page, address)
     else:
-        xinfo_default(page, addr)
+        xinfo_default(page, address)
 
     if page.is_memory_mapped_file:
-        xinfo_mmap_file(page, addr)
+        xinfo_mmap_file(page, address)

@@ -175,11 +175,8 @@ OnlyWithFile
 OnlyWhenQemuKernel
 OnlyWhenUserspace
 OnlyWithKernelDebugInfo
-OnlyWithKernelDebugSymbols
+OnlyWithKernelSymbols
 OnlyWhenPagingEnabled
-OnlyWithTcache
-OnlyWhenHeapIsInitialized
-OnlyWithResolvedHeapSyms
 ```
 Feel free to add more of these decorators yourself!
 

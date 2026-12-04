@@ -3,25 +3,21 @@ from __future__ import annotations
 from re import match
 from re import search
 from struct import unpack_from
-from typing import List
-from typing import Tuple
 
 from pwnlib.util.packing import p16
 from pwnlib.util.packing import u32
 from pwnlib.util.packing import u64
 
 import pwndbg.aglib
-import pwndbg.aglib.kernel
 import pwndbg.aglib.kernel.kmod
+import pwndbg.aglib.kernel.vmmap
 import pwndbg.aglib.memory
-import pwndbg.color.message as M
-import pwndbg.commands
 import pwndbg.lib.cache
-import pwndbg.search
+from pwndbg.color import message
 
 
 @pwndbg.lib.cache.cache_until("start")
-def get() -> Tuple[Tuple[str, str, int], ...]:
+def get() -> tuple[tuple[str, str, int], ...]:
     ks = Kallsyms()
     return tuple(ks.kallsyms)
 
@@ -41,14 +37,14 @@ class Kallsyms:
     - kallsyms_relative_base >= 6.4
     """
 
-    def __init__(self):
-        self.kallsyms: List[Tuple[str, str, int]] = []
-        self.kbase = pwndbg.aglib.kernel.kbase()
+    def __init__(self) -> None:
+        self.kallsyms: list[tuple[str, str, int]] = []
+        self.kbase = pwndbg.aglib.kernel.paging.kbase
         if self.kbase is None:
-            print(M.warn("could not find kbase, kernel has not finished initialization?"))
+            print(message.warn("could not find kbase, kernel has not finished initialization?"))
             return
 
-        mapping = pwndbg.aglib.kernel.first_kernel_ro_page()
+        mapping = pwndbg.aglib.kernel.vmmap.first_kernel_ro_page()
         assert mapping is not None, "kernel memory mappings are missing"
 
         self.r_base = mapping.vaddr
@@ -67,11 +63,11 @@ class Kallsyms:
         if self.token_table is None:
             if not self.find_names_uncompressed():
                 return
-            print(M.info("Detected Uncompressed Kallsyms"))
+            print(message.info("Detected Uncompressed Kallsyms"))
             self.is_uncompressed = True
             self.markers = self.find_markers_uncompressed()
         else:
-            print(M.info("Detected Compressed Kallsyms"))
+            print(message.info("Detected Compressed Kallsyms"))
             self.token_index = self.find_token_index()
             self.markers = self.find_markers()
 
@@ -86,7 +82,7 @@ class Kallsyms:
         self.parse_symbol_table()
         for sym_name, sym_addr, sym_type in pwndbg.aglib.kernel.kmod.all_modules_kallsyms():
             self.kallsyms.append((sym_name, sym_type, sym_addr))
-        print(M.info(f"Found {len(self.kallsyms)} ksymbols"))
+        print(message.info(f"Found {len(self.kallsyms)} ksymbols"))
 
     def find_token_table(self) -> int:
         """
@@ -145,7 +141,7 @@ class Kallsyms:
         current_index = 0x30
 
         position -= 1
-        for tokens_backwards in range(current_index):
+        for _ in range(current_index):
             for chars_in_token in range(50):
                 position -= 1
                 assert position >= 0
@@ -154,7 +150,7 @@ class Kallsyms:
                     break
 
                 if chars_in_token >= 50 - 1:
-                    print(M.error("This structure is not a kallsyms_token_table"))
+                    print(message.error("This structure is not a kallsyms_token_table"))
                     return None
 
         position += 1
@@ -194,7 +190,7 @@ class Kallsyms:
 
         position = self.kernel_ro_mem.find(seq_to_find, self.token_table)
         if position == -1:
-            print(M.error("Unable to find the kallsyms_token_index"))
+            print(message.error("Unable to find the kallsyms_token_index"))
             return None
 
         return position
@@ -231,7 +227,7 @@ class Kallsyms:
             position = self.kernel_ro_mem.rfind(seq_to_find, 0, position)
 
             if position == -1:
-                print(M.error("Failed to find kallsyms_markers"))
+                print(message.error("Failed to find kallsyms_markers"))
                 return None
 
             position -= position % elem_size  # aligning
@@ -418,7 +414,7 @@ class Kallsyms:
             tokens = []
             position = self.token_table
 
-            for num_token in range(256):
+            for _ in range(256):
                 token = ""
                 while self.kernel_ro_mem[position]:
                     token += chr(self.kernel_ro_mem[position])
@@ -431,15 +427,15 @@ class Kallsyms:
 
         return tokens
 
-    def find_names_uncompressed(self):
+    def find_names_uncompressed(self) -> bool:
         # Find the length byte-separated symbol names
         ksymtab_match = search(
             rb"(?:[\x05-\x23][TWtbBrRAdD][a-z0-9_.]{4,34}){14}", self.kernel_ro_mem
         )
 
         if not ksymtab_match:
-            print(M.error("Failed to find kallsyms"))
-            return None
+            print(message.error("Failed to find kallsyms"))
+            return False
 
         kallsyms_names__offset = ksymtab_match.start(0)
 
@@ -465,8 +461,8 @@ class Kallsyms:
             num_syms += 1
 
         if num_syms < 100:
-            print(M.error("Failed to find kallsyms"))
-            return None
+            print(message.error("Failed to find kallsyms"))
+            return False
 
         self.end_of_kallsyms_names_uncompressed = position
         return True
@@ -489,7 +485,7 @@ class Kallsyms:
         while position + 1 < len(self.kernel_ro_mem) and self.kernel_ro_mem[position + 1] == 0:
             position += 1
 
-        for null_separated_bytes_chunks in range(20):
+        for _ in range(20):
             num_non_null_bytes = 1  # we always start at a non-null byte in this loop
             num_null_bytes = (
                 1  # we will at least encounter one null byte before the end of this loop
@@ -521,7 +517,7 @@ class Kallsyms:
             max_number_of_space_between_two_nulls -= 1
 
         if max_number_of_space_between_two_nulls not in (2, 4, 8):
-            print(M.error("Could not guess the architecture register size for kernel"))
+            print(message.error("Could not guess the architecture register size for kernel"))
             return None
 
         self.offset_table_element_size = max_number_of_space_between_two_nulls

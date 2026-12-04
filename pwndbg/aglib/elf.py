@@ -11,12 +11,9 @@ from __future__ import annotations
 import ctypes
 import importlib
 import sys
-from typing import Dict
-from typing import List
 from typing import NamedTuple
-from typing import Tuple
+from typing import TypeAlias
 from typing import TypeVar
-from typing import Union
 
 from elftools.elf.constants import SH_FLAGS
 from elftools.elf.elffile import ELFFile
@@ -24,20 +21,22 @@ from elftools.elf.relocation import Relocation
 from elftools.elf.relocation import RelocationSection
 
 import pwndbg
-import pwndbg.aglib.arch
-import pwndbg.aglib.ctypes
+import pwndbg.aglib
+import pwndbg.aglib.auxv
 import pwndbg.aglib.file
 import pwndbg.aglib.memory
 import pwndbg.aglib.proc
 import pwndbg.aglib.qemu
 import pwndbg.aglib.symbol
 import pwndbg.aglib.vmmap
-import pwndbg.auxv
+import pwndbg.dbg_mod
 import pwndbg.lib.cache
+import pwndbg.lib.compiler.zig
+import pwndbg.lib.config
 import pwndbg.lib.elftypes
 import pwndbg.lib.memory
 from pwndbg.color import message
-from pwndbg.dbg import EventType
+from pwndbg.dbg_mod import EventType
 
 # ELF constants
 PF_X, PF_W, PF_R = 1, 2, 4
@@ -52,9 +51,9 @@ class ELFInfo(NamedTuple):
     ELF metadata and structures.
     """
 
-    header: Dict[str, int | str]
-    sections: List[Dict[str, int | str]]
-    segments: List[Dict[str, int | str]]
+    header: dict[str, int | str]
+    sections: list[dict[str, int | str]]
+    segments: list[dict[str, int | str]]
 
     @property
     def is_pic(self) -> bool:
@@ -65,8 +64,8 @@ class ELFInfo(NamedTuple):
         return self.is_pic
 
 
-Ehdr = Union[pwndbg.lib.elftypes.Elf32_Ehdr, pwndbg.lib.elftypes.Elf64_Ehdr]
-Phdr = Union[pwndbg.lib.elftypes.Elf32_Phdr, pwndbg.lib.elftypes.Elf64_Phdr]
+Ehdr: TypeAlias = pwndbg.lib.elftypes.Elf32_Ehdr | pwndbg.lib.elftypes.Elf64_Ehdr
+Phdr: TypeAlias = pwndbg.lib.elftypes.Elf32_Phdr | pwndbg.lib.elftypes.Elf64_Phdr
 
 
 @pwndbg.dbg.event_handler(EventType.START)
@@ -78,7 +77,6 @@ def update() -> None:
 
     except ImportError:
         print(message.warn("Failed to reload pwndbg.lib.elftypes"))
-        pass
 
     if pwndbg.aglib.arch.ptrsize == 4:
         Ehdr = pwndbg.lib.elftypes.Elf32_Ehdr
@@ -92,8 +90,8 @@ def update() -> None:
 
 T = TypeVar(
     "T",
-    Union[pwndbg.lib.elftypes.Elf32_Ehdr, pwndbg.lib.elftypes.Elf64_Ehdr],
-    Union[pwndbg.lib.elftypes.Elf32_Phdr, pwndbg.lib.elftypes.Elf64_Phdr],
+    pwndbg.lib.elftypes.Elf32_Ehdr | pwndbg.lib.elftypes.Elf64_Ehdr,
+    pwndbg.lib.elftypes.Elf32_Phdr | pwndbg.lib.elftypes.Elf64_Phdr,
 )
 
 
@@ -156,14 +154,14 @@ def get_elf_info_rebased(filepath: str, vaddr: int) -> ELFInfo:
     headers = dict(raw_info.header)
     headers["e_entry"] += load  # type: ignore[operator]
 
-    segments: List[Dict[str, int | str]] = []
+    segments: list[dict[str, int | str]] = []
     for seg in raw_info.segments:
         s = dict(seg)
         for vaddr_attr in ["p_vaddr", "x_vaddr_mem_end", "x_vaddr_file_end"]:
             s[vaddr_attr] += load  # type: ignore[operator]
         segments.append(s)
 
-    sections: List[Dict[str, int | str]] = []
+    sections: list[dict[str, int | str]] = []
     for sec in raw_info.sections:
         s = dict(sec)
         for vaddr_attr in ["sh_addr", "x_addr_mem_end", "x_addr_file_end"]:
@@ -202,19 +200,19 @@ def get_containing_sections(elf_filepath: str, elf_loadaddr: int, vaddr: int):
     return sections
 
 
-def get_vmlinux_unrand_base(elf_filepath: str):
+def get_vmlinux_unrand_base(elf_filepath: str) -> int | None:
     elf = get_elf_info(elf_filepath)
     for seg in elf.segments:
         if seg["p_type"] == "PT_LOAD":
-            return seg["p_vaddr"]
+            return int(seg["p_vaddr"])
     return None
 
 
-def dump_section_by_name(
+def section_by_name(
     filepath: str, section_name: str, try_local_path: bool = False
-) -> Tuple[int, int, bytes] | None:
+) -> tuple[int, int, bytes] | None:
     """
-    Dump the content of a section from an ELF file, return the start address, size and content.
+    Return the content of a section from an ELF file, as a (start address, size, content) tuple.
     """
     # TODO: We should have some cache mechanism or something at `pndbg.aglib.file.get_file()` in the future to avoid downloading the same file multiple times when we are debugging a remote process
     local_path = pwndbg.aglib.file.get_file(filepath, try_local_path=try_local_path)
@@ -225,11 +223,12 @@ def dump_section_by_name(
         return (section["sh_addr"], section["sh_size"], section.data()) if section else None
 
 
-def dump_relocations_by_section_name(
+def relocations_by_section_name(
     filepath: str, section_name: str, try_local_path: bool = False
-) -> Tuple[Relocation, ...] | None:
+) -> tuple[Relocation, ...]:
     """
-    Dump the relocation entries of a section from an ELF file, return a generator of Relocation objects.
+    Return the relocation entries of a section from an ELF file as a (possibly empty)
+    tuple of Relocation objects.
     """
     # TODO: We should have some cache mechanism or something at `pndbg.aglib.file.get_file()` in the future to avoid downloading the same file multiple times when we are debugging a remote process
     local_path = pwndbg.aglib.file.get_file(filepath, try_local_path=try_local_path)
@@ -238,7 +237,7 @@ def dump_relocations_by_section_name(
         elffile = ELFFile(f)
         section = elffile.get_section_by_name(section_name)
         if section is None or not isinstance(section, RelocationSection):
-            return None
+            return ()
         return tuple(section.iter_relocations())
 
 
@@ -249,8 +248,7 @@ def exe() -> Ehdr | None:
     Return a loaded ELF header object pointing to the Ehdr of the
     main executable.
     """
-    e = entry()
-    if e:
+    if e := entry():
         return load(e)
     return None
 
@@ -261,20 +259,18 @@ def entry() -> int:
     """
     Return the address of the entry point for the main executable.
     """
-    entry = pwndbg.auxv.get().AT_ENTRY
-    if entry:
+    if entry := pwndbg.aglib.auxv.get().AT_ENTRY:
         return entry
 
     inf = pwndbg.dbg.selected_inferior()
-    entry = inf.main_module_entry()
-    if entry:
+    if entry := inf.main_module_entry():
         return entry
 
     # Try common names
     for name in ["_start", "start", "__start", "main"]:
         try:
             return pwndbg.aglib.symbol.lookup_symbol_addr(name) or 0
-        except pwndbg.dbg_mod.Error:
+        except pwndbg.dbg_mod.DebuggerError:
             pass
 
     # Can't find it, give up.
@@ -294,7 +290,7 @@ def reset_ehdr_type_loaded() -> None:
     ehdr_type_loaded = 0
 
 
-def get_ehdr(pointer: int) -> Tuple[int | None, Ehdr | None]:
+def get_ehdr(pointer: int) -> tuple[int | None, Ehdr | None]:
     """
     Returns an ehdr object for the ELF pointer points into.
 
@@ -344,7 +340,9 @@ def get_ehdr(pointer: int) -> Tuple[int | None, Ehdr | None]:
     ei_class = pwndbg.aglib.memory.byte(base + 4)
 
     # Find out where the section headers start
-    Elfhdr: Elf32_Ehdr | Elf64_Ehdr | None = read(Ehdr, base)  # type: ignore[type-var]
+    Elfhdr: pwndbg.lib.elftypes.Elf32_Ehdr | pwndbg.lib.elftypes.Elf64_Ehdr | None = read(
+        Ehdr, base
+    )  # type: ignore[type-var]
     return ei_class, Elfhdr
 
 
@@ -379,13 +377,13 @@ def iter_phdrs(ehdr: Ehdr):
     first_phdr = phdr.address
     PhdrType = phdr.type
 
-    for i in range(0, phnum):
+    for i in range(phnum):
         p_phdr = int(first_phdr + (i * phentsize))
         p_phdr = read(PhdrType, p_phdr)
         yield p_phdr
 
 
-def map(pointer: int, objfile: str = "") -> Tuple[pwndbg.lib.memory.Page, ...]:
+def map(pointer: int, objfile: str = "") -> tuple[pwndbg.lib.memory.Page, ...]:
     """
     Given a pointer into an ELF module, return a list of all loaded
     sections in the ELF.
@@ -409,11 +407,12 @@ def map(pointer: int, objfile: str = "") -> Tuple[pwndbg.lib.memory.Page, ...]:
     return map_inner(ei_class, ehdr, objfile)
 
 
-def map_inner(ei_class: int, ehdr: Ehdr, objfile: str) -> Tuple[pwndbg.lib.memory.Page, ...]:
+def map_inner(ei_class: int, ehdr: Ehdr, objfile: str) -> tuple[pwndbg.lib.memory.Page, ...]:
     if not ehdr:
         return ()
 
     base = int(ehdr.address)
+    ptrsize: int = pwndbg.aglib.arch.ptrsize
 
     # For each Program Header which would load data into our
     # address space, create a representation of each individual
@@ -422,7 +421,7 @@ def map_inner(ei_class: int, ehdr: Ehdr, objfile: str) -> Tuple[pwndbg.lib.memor
     # Entries are processed in-order so that later entries
     # which change page permissions (e.g. PT_GNU_RELRO) will
     # override their small subset of address space.
-    pages: List[pwndbg.lib.memory.Page] = []
+    pages: list[pwndbg.lib.memory.Page] = []
     for phdr in iter_phdrs(ehdr):
         memsz = int(phdr.p_memsz)
 
@@ -451,7 +450,11 @@ def map_inner(ei_class: int, ehdr: Ehdr, objfile: str) -> Tuple[pwndbg.lib.memor
                 page.flags = flags
             else:
                 page = pwndbg.lib.memory.Page(
-                    page_addr, pwndbg.lib.memory.PAGE_SIZE, flags, offset + (page_addr - vaddr)
+                    page_addr,
+                    pwndbg.lib.memory.PAGE_SIZE,
+                    flags,
+                    offset + (page_addr - vaddr),
+                    ptrsize,
                 )
                 pages.append(page)
 
@@ -473,13 +476,13 @@ def map_inner(ei_class: int, ehdr: Ehdr, objfile: str) -> Tuple[pwndbg.lib.memor
 
     # Fill in any gaps with no-access pages.
     # This is what the linker does, and what all the '---p' pages are.
-    gaps: List[pwndbg.lib.memory.Page] = []
+    gaps: list[pwndbg.lib.memory.Page] = []
     for i in range(len(pages) - 1):
         a, b = pages[i : i + 2]
         a_end = a.vaddr + a.memsz
         b_begin = b.vaddr
         if a_end != b_begin:
-            gaps.append(pwndbg.lib.memory.Page(a_end, b_begin - a_end, 0, b.offset))
+            gaps.append(pwndbg.lib.memory.Page(a_end, b_begin - a_end, 0, b.offset, ptrsize))
 
     pages.extend(gaps)
 

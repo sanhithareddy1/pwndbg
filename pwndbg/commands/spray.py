@@ -4,12 +4,15 @@ import argparse
 
 from pwnlib.util.cyclic import cyclic
 
-import pwndbg.color.message as M
+import pwndbg.aglib.memory
+import pwndbg.aglib.vmmap
 import pwndbg.commands
+import pwndbg.dbg_mod
+from pwndbg.color import message
 from pwndbg.commands import CommandCategory
 
 parser = argparse.ArgumentParser(description="Spray memory with cyclic() generated values")
-parser.add_argument("addr", help="Address to spray")
+parser.add_argument("addr", help="Address to spray", type=int)
 parser.add_argument(
     "length",
     help="Length of byte sequence, when unspecified sprays until the end of vmmap which address belongs to",
@@ -39,7 +42,7 @@ def spray(addr, length, value, only_funcptrs) -> None:
         page = pwndbg.aglib.vmmap.find(addr)
         if page is None:
             print(
-                M.error(
+                message.error(
                     f"Invalid address {addr}: can't find vmmap containing it to determine the spray length"
                 )
             )
@@ -55,10 +58,7 @@ def spray(addr, length, value, only_funcptrs) -> None:
             value_bytes = bytes(value, "utf-8")
 
         value_length = len(value_bytes)
-        value_bytes = value_bytes * (int(length) // value_length)
-
-        if length % value_length != 0:
-            value_bytes += value_bytes[: (length % value_length)]
+        value_bytes = (value_bytes * (length // value_length + 1))[:length]
     else:
         value_bytes = cyclic(length, n=pwndbg.aglib.arch.ptrsize)
 
@@ -74,8 +74,8 @@ def spray(addr, length, value, only_funcptrs) -> None:
                 if page is not None and page.execute:
                     pwndbg.aglib.memory.write(addr + i, value_bytes[i : i + ptrsize])
                     addresses_written += 1
-            print(M.notice(f"Overwritten {addresses_written} function pointers"))
+            print(message.notice(f"Overwritten {addresses_written} function pointers"))
         else:
             pwndbg.aglib.memory.write(addr, value_bytes)
-    except pwndbg.dbg_mod.Error as e:
-        print(M.error(e))
+    except pwndbg.dbg_mod.DebuggerError as e:
+        print(message.error(e))

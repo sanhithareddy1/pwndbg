@@ -8,53 +8,48 @@ from __future__ import annotations
 
 import argparse
 import functools
-import inspect
-import io
 import logging
-from enum import Enum
+import re
+from collections.abc import Callable
+from enum import StrEnum
 from typing import Any
-from typing import Callable
-from typing import Dict
-from typing import List
-from typing import Literal
-from typing import Optional
-from typing import Set
-from typing import Tuple
 from typing import TypeVar
 
 from typing_extensions import ParamSpec
 from typing_extensions import override
 
-import pwndbg.aglib.heap
+import pwndbg.aglib
 import pwndbg.aglib.kernel
 import pwndbg.aglib.proc
 import pwndbg.aglib.qemu
-import pwndbg.aglib.regs
-import pwndbg.color.message as message
+import pwndbg.aglib.remote
+import pwndbg.aglib.vmmap
+import pwndbg.color
+import pwndbg.dbg_mod
+import pwndbg.dintegration
 import pwndbg.exception
-from pwndbg.aglib.heap.ptmalloc import DebugSymsHeap
-from pwndbg.aglib.heap.ptmalloc import GlibcMemoryAllocator
-from pwndbg.aglib.heap.ptmalloc import HeuristicHeap
-from pwndbg.aglib.heap.ptmalloc import SymbolUnresolvableError
+from pwndbg.color import message
+from pwndbg.lib import CompilerNotFoundError
+from pwndbg.lib import TypeNotRecoveredError
+from pwndbginit import is_reloading
 
 log = logging.getLogger(__name__)
 
 T = TypeVar("T")
 P = ParamSpec("P")
 
-commands: List[CommandObj] = []
-command_names: Set[str] = set()
+commands: list[CommandObj] = []
+command_names: set[str] = set()
 
 
-class CommandCategory(str, Enum):
+class CommandCategory(StrEnum):
     START = "Start"
     NEXT = "Step/Next/Continue"
     CONTEXT = "Context"
-    PTMALLOC2 = "GLibc ptmalloc2 Heap"
-    JEMALLOC = "jemalloc Heap"
+    GLIBC_MALLOC = "GLibc Heap"
+    ALLOCATORS = "Allocators"
     BREAKPOINT = "Breakpoint"
     MEMORY = "Memory"
-    MUSL = "musl"
     STACK = "Stack"
     REGISTER = "Register"
     PROCESS = "Process"
@@ -70,25 +65,11 @@ class CommandCategory(str, Enum):
     DEV = "Developer"
 
 
-GDB_BUILTIN_COMMANDS = pwndbg.dbg.commands()
-
-# Set in `reload` command so that we can skip double checking for registration
-# of an already existing command when re-registering GDB CLI commands
-# (there is no way to unregister a command in GDB 12.x)
-pwndbg_is_reloading = False
-if pwndbg.dbg.is_gdblib_available():
-    import gdb
-
-    pwndbg_is_reloading = getattr(gdb, "pwndbg_is_reloading", False)
-
-
 class InvalidDebuggerError(Exception):
     """
     Raised when a command is called in a debugger for which
     it is disallowed.
     """
-
-    pass
 
 
 class CommandFormatter(argparse.RawDescriptionHelpFormatter):
@@ -101,7 +82,38 @@ class CommandFormatter(argparse.RawDescriptionHelpFormatter):
     """
 
     @override
-    def _get_help_string(self, action):
+    def format_help(self) -> str:
+        """
+        Formats the help string to reorder it, so that its first description line is first
+        and the usage string is second. This means we change the help from:
+            usage: command [-flags]
+
+            First line description
+
+            positional arguments: (... etc)
+
+        To:
+            First line description
+
+            usage: command [-flags]
+
+            positional arguments: (... etc)
+
+        We do this for GDB as it takes the first line of command help for its 'apropos <cmd>' command.
+        See #3502 for more information.
+        """
+
+        # Do this only if there are at least two items
+        if len(self._root_section.items) >= 2:
+            self._root_section.items[0], self._root_section.items[1] = (
+                self._root_section.items[1],
+                self._root_section.items[0],
+            )
+
+        return super().format_help()
+
+    @override
+    def _get_help_string(self, action: argparse.Action) -> str:
         # Yoinked from argparse.ArgumentDefaultsHelpFormatter with
         # the added ` and action.default not in (None, False)` check.
         help_ = action.help
@@ -130,7 +142,7 @@ class CommandObj:
     debugger.
     """
 
-    builtin_override_whitelist: Set[str] = {
+    builtin_override_whitelist: set[str] = {
         "up",
         "down",
         "search",
@@ -139,7 +151,7 @@ class CommandObj:
         "starti",
         "ignore",
     }
-    history: Dict[int, str] = {}
+    history: dict[int, str] = {}
 
     def __init__(
         self,
@@ -147,41 +159,42 @@ class CommandObj:
         parser: argparse.ArgumentParser,
         command_name: str | None,
         category: CommandCategory,
-        aliases: List[str],
+        aliases: list[str],
         examples: str,
         notes: str,
         /,  # All parameters must be passed in positionally
     ) -> None:
         assert function
-        self.function = function
+        self.function: Callable[..., str | None] = function
 
-        self.command_name = command_name
-        if self.command_name is None:
+        if command_name is None:
             # Take the command name from the name of the function
             # which defines it, but replace '_' with '-'.
-            self.command_name = function.__name__.replace("_", "-")
+            self.command_name: str = function.__name__.replace("_", "-")
+        else:
+            self.command_name = command_name
 
         assert "_" not in self.command_name and "Use '-' instead of '_' in command names."
         assert self.command_name not in command_names and "Command already exists."
         assert (
-            not (
-                self.command_name in GDB_BUILTIN_COMMANDS
-                and self.command_name not in CommandObj.builtin_override_whitelist
-                and not pwndbg_is_reloading
-            )
-            and "Cannot override non-whitelisted built-in command."
-        )
+            self.command_name not in pwndbg.dbg.commands()
+            or self.command_name in CommandObj.builtin_override_whitelist
+            or is_reloading()
+        ), "Cannot override non-whitelisted built-in command."
 
         assert category
-        self.category = category
+        self.category: CommandCategory = category
 
-        self.aliases = aliases
-        self.examples = examples.strip()
-        self.notes = notes.strip()
+        self.aliases: list[str] = aliases
+        self.examples: str = examples.strip()
+        self.notes: str = notes.strip()
 
         assert parser
-        self.parser = parser
-        # Sets self.help_str and self.description (among other stuff).
+        self.parser: argparse.ArgumentParser = parser
+        # Sets self.help_str, self.description and self.subcommand_names (among other stuff).
+        self.help_str: str
+        self.description: str
+        self.subcommand_names: list[str] | None
         self.initialize_parser()
 
         # Let the debugger and pwndbg global state know about it.
@@ -189,26 +202,41 @@ class CommandObj:
 
         # For commands like hexdump where you get new output from
         # continuous invocations.
-        self.repeat = False
+        self.repeat: bool = False
 
-    def register_command(self):
+    def register_command(self) -> None:
         """
         Register this object command with the underlying debugger
         and update pwndbg global state to know about this command.
         """
 
-        def _handler(_debugger, arguments, is_interactive):
+        def _handler(
+            _debugger: pwndbg.dbg_mod.Debugger, arguments: str, is_interactive: bool
+        ) -> None:
             self.invoke(arguments, is_interactive)
+
+        if self.subcommand_names is not None and len(self.subcommand_names) > 0:
+            # In order to add `help <main> <sub>` support, the main
+            # command needs to be registered as a prefix command in
+            # GDB. Since this causes help info duplication, for now
+            # we simply show a hint to use `--help`
+            potential_newline: str = "" if self.aliases else "\n"
+            self.help_str += f"{potential_newline}Hint: Use `{self.command_name} <subcmd> --help` if you want to see subcommand information."
 
         # Keep a handle to the command and its aliases so we can
         # easily remove them if necessary (not supported with GDB).
-        self.handles = []
+        self.handles = [
+            # Tell the debugger about the command...
+            pwndbg.dbg.add_command(
+                self.command_name, _handler, self.help_str, self.subcommand_names
+            )
+        ]
 
-        # Tell the debugger about the command...
-        self.handles.append(pwndbg.dbg.add_command(self.command_name, _handler, self.help_str))
         # ...and all of its aliases.
-        for alias in self.aliases:
-            self.handles.append(pwndbg.dbg.add_command(alias, _handler, self.help_str))
+        self.handles.extend(
+            pwndbg.dbg.add_command(alias, _handler, self.help_str, self.subcommand_names)
+            for alias in self.aliases
+        )
 
         command_names.add(self.command_name)
         commands.append(self)
@@ -221,47 +249,7 @@ class CommandObj:
     def has_examples_string(text: str) -> bool:
         return any(ex in text.lower() for ex in ("example:", "examples:"))
 
-    def initialize_parser(self):
-        # Set parser.prog so the help is generated properly.
-        self.parser.prog = self.command_name
-
-        # We want to run all integer and otherwise-unspecified arguments
-        # through fix() so that GDB parses it.
-        # FIXME: this is weird
-        for action in self.parser._actions:
-            if isinstance(action, argparse._SubParsersAction):
-                action.type = str
-            if action.dest == "help":
-                continue
-            if action.type is int:
-                action.type = fix_int_reraise_arg
-            elif action.type is None:
-                action.type = fix_reraise_arg
-
-        assert (
-            self.parser.formatter_class is argparse.HelpFormatter
-            and "All pwndbg commands should use the same formatter."
-        )
-
-        self.parser.formatter_class = CommandFormatter
-
-        # Used by `pwndbg [filter]`
-        assert (
-            self.parser.description
-            and self.parser.description.strip()
-            and "A command must contain a description."
-        )
-        self.description = self.parser.description = self.parser.description.strip()
-
-        assert (
-            not self.has_examples_string(self.description)
-            and "Put examples into pwndbg.commands.Command(examples=your_example)."
-        )
-        assert (
-            not self.has_notes_string(self.description)
-            and "Put notes into pwndbg.commands.Command(notes=your_note)."
-        )
-
+    def setup_epilog(self) -> None:
         # Build the actual epilog from the examples, notes and passed epilog.
         self.epilog = ""
         self.pure_epilog = ""
@@ -303,22 +291,184 @@ class CommandObj:
         # Update the parser so the help is correctly generated.
         self.parser.epilog = self.epilog = self.epilog.strip()
 
+    @staticmethod
+    def initialize_parser_recursively(
+        parser: argparse.ArgumentParser, top_level_name: str, level: int
+    ) -> None:
+        if level == 0:
+            # Top level command
+            assert parser.prog[0] != " "
+            assert top_level_name == ""
+        else:
+            # Workaround until https://github.com/pwndbg/pwndbg/issues/3523
+            # is fixed.
+            parser.prog = (
+                pwndbg.color.strip(parser.prog)
+                .replace("pwndbg-lldb", "")
+                .replace("launch_guest.py", "")
+                .replace("python3 -m tests.host.lldb.launch_guest", "")
+            )
+            # A level one subcommand will have parser.prog == " install"
+            # while a level two subcommand will have parser.prog == "install ida".
+            # Except on lldb, where its " install ida" (after the replace).
+            # How does this make sense? So annoying..
+            assert top_level_name != ""
+            if level == 1:
+                assert parser.prog[0] == " ", (
+                    "Pwndbg automatically sets the subparser's prog. Don't touch it, just set the name."
+                )
+            else:
+                parser.prog = parser.prog.strip()
+                assert parser.prog.count(" ") == level - 1, (
+                    "Pwndbg automatically sets the subparser's prog. Don't touch it, just set the name."
+                )
+                parser.prog = " " + parser.prog
+
+        parser.prog = top_level_name + parser.prog
+
+        # We want to run all integer and otherwise-unspecified arguments
+        # through fix() so that GDB parses it.
+        for action in parser._actions:
+            if action.dest == "help":
+                # The HelpAction exists by default and handles `-h` and `--help`.
+                # No need to do anything about it.
+                continue
+
+            if isinstance(action, argparse._SubParsersAction):
+                # `_choices_actions` holds only subcommands that have `help=` set,
+                # while `choices` holds all names, including aliases.
+                real_names = {a.dest for a in action._choices_actions}
+                # An alias and its original are the same parser object, so we skip
+                # duplicates to avoid reporting an alias as a missing `help=`.
+                seen_parsers = set()
+                for name, subparser in action.choices.items():
+                    if id(subparser) in seen_parsers:
+                        continue
+                    seen_parsers.add(id(subparser))
+
+                    # A name not in `real_names` means a subcommand without `help=`.
+                    if name not in real_names:
+                        print(message.error(f"Error parsing arguments for command: {parser.prog}"))
+                        print("You must add a `help=` string to your subcommand.")
+                        print(f"Erroneous subcommand: '{name}'")
+                        assert False, (
+                            "You must add a `help=` string to your subcommand's add_parser() call."
+                        )
+            elif action.help is None:
+                # When we do `cmd -h` we want each argument to have a one-line
+                # description.
+                print(message.error(f"Error parsing arguments for command: {parser.prog}"))
+                print("You must add a `help=` string to your argument.")
+                print(f"Erroneous action:\n\t{repr(action)}\n")
+                assert False, "You must add a `help=` string to your argument."
+
+            if action.type is int:
+                action.type = parse_command_argument_to_int
+            elif type(action) is argparse._StoreAction and action.type is None:
+                # Prevents bugs like https://github.com/pwndbg/pwndbg/pull/3477
+                print(message.error(f"Error parsing arguments for command: {parser.prog}"))
+                print("You must set the argument type for a store action.")
+                print(f"Erroneous action:\n\t{repr(action)}\n")
+                assert False, "You must set the argument type for a store action."
+
+        assert (
+            parser.formatter_class is argparse.HelpFormatter
+            and "All pwndbg commands should use the same formatter."
+        )
+
+        parser.formatter_class = CommandFormatter
+
+        # Used by `pwndbg [filter]`
+        assert (
+            parser.description
+            and parser.description.strip()
+            and "A command must contain a description."
+        )
+        parser.description = parser.description.strip()
+
+        # Run recursively on subparsers (if any)
+        for action in parser._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                if level == 0:
+                    top_level_name = parser.prog
+                last_prog = "<doesn't exist>"
+                for subparser in action.choices.values():
+                    # Argparse creates duplicate objects for aliases, we don't need to
+                    # reparse them (and shouldn't, as we will mess up the parser.prog).
+                    if subparser.prog != last_prog:
+                        CommandObj.initialize_parser_recursively(
+                            subparser, top_level_name, level + 1
+                        )
+
+                    last_prog = subparser.prog
+
+    def initialize_parser(self) -> None:
+        # Set parser.prog so the help is generated properly.
+        self.parser.prog = self.command_name
+
+        # Clean up and check subcommands as well
+        CommandObj.initialize_parser_recursively(self.parser, "", 0)
+
+        # Add non-alias subcommands to self.subcommand_names which will
+        # register them for tab-completion in the debugger.
+        self.subcommand_names = None
+
+        for action in self.parser._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                self.subcommand_names = []
+                last_prog = "<doesn't exist>"
+                for subcmd_name, subparser in action.choices.items():
+                    if subparser.prog != last_prog:
+                        self.subcommand_names.append(subcmd_name)
+                    last_prog = subparser.prog
+                # Not sure what multiple subparser actions would mean..
+                break
+
+        assert self.parser.description
+        self.description = self.parser.description
+
+        assert (
+            not self.has_examples_string(self.description)
+            and "Put examples into pwndbg.commands.Command(examples=your_example)."
+        )
+        assert (
+            not self.has_notes_string(self.description)
+            and "Put notes into pwndbg.commands.Command(notes=your_note)."
+        )
+
+        self.setup_epilog()
+
         # Generate command help (after stripping the parser's variables
         # and defining a formatter).
         self.help_str = self.parser.format_help()
 
     def invoke(self, argument: str, from_tty: bool) -> None:
         """Invoke the command with an argument string"""
-        if not pwndbg.dbg.selected_inferior():
+        try:
+            _ = pwndbg.dbg.selected_inferior()
+        except pwndbg.dbg_mod.NoInferior:
             log.error("Pwndbg commands require a target binary to be selected")
             return
 
         # Put the arguments through the debugger
         try:
             arg_list = pwndbg.dbg.lex_args(argument)
-        except (TypeError, pwndbg.dbg_mod.Error):
+        except (TypeError, pwndbg.dbg_mod.DebuggerError):
             pwndbg.exception.handle(self.function.__name__)
             return
+
+        # Check OnlyWhenRunning before argparse so default arguments like
+        # "$sp"/"$rip" don't blow up with cryptic resolution errors when
+        # the program isn't running. Allow -h/--help through so users can
+        # always read command help. See #1462.
+        if "-h" not in arg_list and "--help" not in arg_list:
+            allow_core = getattr(self.function, "_pwndbg_only_when_running_allow_core", None)
+            if allow_core is not None and not (
+                pwndbg.aglib.proc.alive()
+                and not (not allow_core and pwndbg.aglib.proc.is_core_file())
+            ):
+                log.error(f"{func_name(self.function)}: The program is not being run.")
+                return
 
         # Put the arguments through argparse
         try:
@@ -373,17 +523,45 @@ class CommandObj:
             pwndbg.exception.handle(self.function.__name__)
         except ConnectionRefusedError:
             print(message.error("Connection Refused Exception."))
-            print(message.hint("Did an integration provider die?"), end="")
-            # If yes, the resulting state can be really messy.
-            if pwndbg.integration.provider_name != "none":
-                print(
-                    message.hint(
-                        f" Automatically disabled {pwndbg.integration.provider_name} integration."
-                    )
-                )
-                pwndbg.integration.provider.disable()
+            print(message.hint("Did the decompiler integration connection die?"), end="")
+            # If yes, we need to throw the connection out and fix up the manager's
+            # state. The manager has not yet realized that the connection is doomed,
+            # so we can check like this if we *were* connected.
+            if pwndbg.dintegration.manager.is_connected():
+                decompiler_name = pwndbg.dintegration.manager.decompiler_name()
+                pwndbg.dintegration.manager.disconnect()
+                print(message.hint(f" Automatically disabled {decompiler_name} integration."))
+                print("Feel free to re-enable manually.")
             else:
                 print()
+        except TypeNotRecoveredError as e:
+            print(message.error(f"recovering {e.name} failed with error:"))
+            print(e)
+            if "CONFIG_RANDSTRUCT" in pwndbg.aglib.kernel.kconfig_mod.kconfig():
+                print(
+                    message.warn(
+                        "please note that some structs may not be recoverable when CONFIG_RANDSTRUCT=y"
+                    )
+                )
+        except CompilerNotFoundError as e:
+            arch = pwndbg.aglib.arch
+            print(
+                message.error(
+                    f"Could not find a suitable compiler for {(arch.name, arch.endian, arch.ptrsize)}."
+                )
+            )
+            print(e)
+            print(
+                "\nPlease install either zig or clang and make sure they are accessible in your PATH."
+            )
+            print("They support cross-compilation by default.")
+            print(
+                "We will also pick up GCC if you have the correct version (for this cpu arch) installed.\n"
+            )
+            print(
+                "If you have a compiler for your target architecture installed but we are not detecting it,"
+            )
+            print("please open a bug report!")
 
         except Exception:
             pwndbg.exception.handle(self.function.__name__)
@@ -403,13 +581,15 @@ class Command:
         *,  # All further parameters are not positional
         category: CommandCategory,
         command_name: str | None = None,
-        aliases: List[str] = [],
+        aliases: list[str] = None,
         examples: str = "",
         notes: str = "",
-        only_debuggers: Set[pwndbg.dbg_mod.DebuggerType] = None,
-        exclude_debuggers: Set[pwndbg.dbg_mod.DebuggerType] = None,
+        only_debuggers: set[pwndbg.dbg_mod.DebuggerType] | None = None,
+        exclude_debuggers: set[pwndbg.dbg_mod.DebuggerType] | None = None,
     ) -> None:
         # Setup an ArgumentParser even if we were only passed a description.
+        if aliases is None:
+            aliases = []
         if isinstance(parser_or_desc, str):
             self.parser = argparse.ArgumentParser(description=parser_or_desc)
         else:
@@ -434,7 +614,7 @@ class Command:
         # Also make sure it raises an error if it is called from the code.
         if self.only_debuggers is not None and pwndbg.dbg.name() not in self.only_debuggers:
 
-            def decorator(*args, **kwargs):
+            def decorator(*args: Any, **kwargs: Any) -> None:
                 raise InvalidDebuggerError(
                     f"This command cannot be used in {pwndbg.dbg.name()}.\n"
                     f"It is only valid for {self.only_debuggers}."
@@ -443,7 +623,7 @@ class Command:
             return decorator  # type: ignore[return-value]
         if self.exclude_debuggers is not None and pwndbg.dbg.name() in self.exclude_debuggers:
 
-            def decorator(*args, **kwargs):
+            def decorator(*args: Any, **kwargs: Any) -> None:
                 raise InvalidDebuggerError(
                     f"This command cannot be used in {pwndbg.dbg.name()}.\n"
                     f"It is invalid for {self.exclude_debuggers}."
@@ -464,49 +644,45 @@ class Command:
         )
 
 
-def fix(
-    arg: pwndbg.dbg_mod.Value | str, sloppy: bool = False, quiet: bool = True, reraise: bool = False
+def parse_command_argument(
+    arg: str, sloppy: bool = False, quiet: bool = True, reraise: bool = False
 ) -> str | pwndbg.dbg_mod.Value | None:
     """Fix a single command-line argument coming from the CLI.
 
     Arguments:
         arg: Original string representation (e.g. '0', '$rax', '$rax+44')
-        sloppy: If ``arg`` cannot be evaluated, return ``arg``. (default: False)
+        sloppy: If `arg` cannot be evaluated, return `arg`. (default: False)
         quiet: If an error occurs, suppress it. (default: True)
         reraise: If an error occurs, raise the exception. (default: False)
 
     Returns:
-        Ideally a ``Value`` object.  May return a ``str`` if ``sloppy==True``.
-        May return ``None`` if ``sloppy == False and reraise == False``.
+        Ideally a `Value` object.  May return a `str` if `sloppy==True`.
+        May return `None` if `sloppy == False and reraise == False`.
     """
     if isinstance(arg, pwndbg.dbg_mod.Value):
         return arg
 
     frame = pwndbg.dbg.selected_frame()
-    target: pwndbg.dbg_mod.Frame | pwndbg.dbg_mod.Process = (
-        frame if frame else pwndbg.dbg.selected_inferior()
-    )
-    assert target, "Reached command expression evaluation with no frame or inferior"
+    try:
+        target: pwndbg.dbg_mod.Frame | pwndbg.dbg_mod.Process = (
+            frame or pwndbg.dbg.selected_inferior()
+        )
+    except pwndbg.dbg_mod.NoInferior:
+        raise AssertionError("Reached command expression evaluation with no frame or inferior")
 
     # Try to evaluate the expression in the local, or, failing that, global
-    # context.
+    # context. If a symbol is in the expression, returns the Value of the symbol.
     try:
         return target.evaluate_expression(arg)
-    except Exception:
+    except pwndbg.dbg_mod.DebuggerError:
         pass
 
     ex = None
     try:
-        # This will fail if gdblib is not available. While the next check
-        # alleviates the need for this call, it's not really equivalent, and
-        # we'll need a debugger-agnostic version of regs.fix() if we want to
-        # completely get rid of this call. We can't do that now because there's
-        # no debugger-agnostic architecture functions. Those will come later.
-        #
-        # TODO: Port architecutre functions and `pwndbg.gdblib.regs.fix` to debugger-agnostic API and remove this.
+        # replaces all occurances of some_register to $some_register
         arg = pwndbg.aglib.regs.fix(arg)
         return target.evaluate_expression(arg)
-    except Exception as e:
+    except pwndbg.dbg_mod.DebuggerError as e:
         ex = e
 
     # If that fails, try to treat the argument as the name of a register, and
@@ -514,8 +690,7 @@ def fix(
     if frame:
         regs = frame.regs()
         arg = arg.strip()
-        if arg.startswith("$"):
-            arg = arg[1:]
+        arg = arg.removeprefix("$")
         reg = regs.by_name(arg)
         if reg:
             return reg
@@ -534,49 +709,168 @@ def fix(
     return None
 
 
-def fix_reraise(*a, **kw) -> str | pwndbg.dbg_mod.Value | None:
-    # Type error likely due to https://github.com/python/mypy/issues/6799
-    return fix(*a, reraise=True, **kw)  # type: ignore[misc]
+def parse_command_argument_to_int(arg: str) -> int:
+    """
+    Takes a command argument and tries to evaluate it through the debugger
+    (is it a register? a symbol? a (hex) number? an expression) and get back
+    an int.
 
+    Use this to parse arguments when you need an int.
 
-def fix_reraise_arg(arg) -> pwndbg.dbg_mod.Value:
-    """fix_reraise wrapper for evaluating command arguments"""
+    Note: this is automatically applied to every argparse argument that
+    declares `type=int`, see initialize_parser_recursively().
+
+    Raises:
+        ArgumentTypeError if we could not coerce the argument to an int
+    """
     try:
         # Will always return pwndbg.dbg_mod.Value because
         # sloppy=False (not str) and reraise=True (not None)
-        fixed = fix(arg, sloppy=False, quiet=True, reraise=True)
+        fixed = parse_command_argument(arg, sloppy=False, quiet=True, reraise=True)
         assert isinstance(fixed, pwndbg.dbg_mod.Value)
-        return fixed
-    except pwndbg.dbg_mod.Error as dbge:
+    except pwndbg.dbg_mod.DebuggerError as dbge:
+        unknown_type = re.search(
+            r"'([^\n]*)' has unknown type; cast it to its declared type", str(dbge)
+        )
+        if unknown_type:
+            # GDB gives this error for a data symbol (global variable, i.e. not
+            # a function) and we don't have the debug info for its type (which
+            # is needed because it is trying to resolve the variable's value).
+            # LLDB gives the same error (wild no?), although it also does so for
+            # functions. Provide a better hint to the user on what they should
+            # do.
+
+            # We extract the actual variable name from the error instead of
+            # use `arg`, because for e.g. `a.b+2` we want to say "use &a" and not
+            # "use &a.b+2".
+            varname = unknown_type[1]
+            maybe_quoted = (
+                varname
+                # ~heuristic regex to check if the var name needs quoting
+                if re.fullmatch(r"[A-Za-z_]\w*(::[A-Za-z_]\w*)*", varname)
+                else f"'{varname}'"
+            )
+            raise argparse.ArgumentTypeError(
+                "no debug info (type info) available for "
+                + message.hint(varname)
+                + ". use "
+                + message.hint(f"&{maybe_quoted}")
+                + " for its address, "
+                + message.hint(f"(void*){maybe_quoted}")
+                + " if it's a pointer etc."
+            )
         raise argparse.ArgumentTypeError(f"debugger couldn't resolve argument '{arg}': {dbge}")
 
+    # A symbol evaluates to its value. This is kind of inherently tricky, because you
+    # may pass in `my_stack_local_int` and expect to get the value back, or pass in
+    # `main_arena` and expect to get the address of the struct back.
+    # Hopefully the behaviour of "if the symbol value is coearcable to an int, return
+    # an int, otherwise return the symbol's address" is intuitive to users.
+    # If they want an address even for a local, they can use `&'my_stack_local_int'`.
 
-def fix_int(*a, **kw) -> int:
-    return int(fix(*a, **kw))
+    # GDB doesn't complain about lacking a function's type, so that always works.
+    # If the symbol is a data variable, and we don't have debug info / type info,
+    # we cannot tell whether we should dereference or not (an int? a struct?). This
+    # case will always be cought by the try-except above.
 
+    # In other words `cmd 'data-symbol-for-which-i-dont-have-type-info'` doesn't work,
+    # you must either prefix with & or cast. NOTE: This might not be desirable, we will
+    # see if users complain. We could fix it by adding a lookup_symbol() (which always
+    # returns the address) as a fallback in parse_command_argument() at the cost of consistency.
 
-def fix_int_reraise(*a, **kw) -> int:
-    return fix_int(*a, reraise=True, **kw)
-
-
-def fix_int_reraise_arg(arg) -> int:
-    """fix_int_reraise wrapper for evaluating command arguments"""
+    # Try symbol value
     try:
-        fixed = fix_reraise_arg(arg)
         return int(fixed)
-    except pwndbg.dbg_mod.Error as e:
+    except pwndbg.dbg_mod.DebuggerError as e:
+        coercion_error = e
+
+    # Try symbol address (necessary for functions, arrays, structs and unions (e.g. malloc,
+    # main_arena))
+    addr = fixed.address
+    if addr is None:
         raise argparse.ArgumentTypeError(
-            f"couldn't convert '{arg}' ({fixed.type.name_to_human_readable}) to int: {e}"
+            f"couldn't convert '{arg}' ({fixed.type.name_to_human_readable}) to int: not coerceable to int ({coercion_error}) nor addressable."
         )
+    return int(addr)
+
+
+def parse_command_argument_to_int_or_str(arg: str) -> int | str:
+    """
+    Takes a command argument and tries to evaluate it through the debugger
+    (is it a register? a symbol? a (hex) number? an expression) and get back
+    an int.
+
+    If it cannot, returns the same argument back.
+
+    Used for e.g. vmmap.
+    """
+    try:
+        int_res: int = parse_command_argument_to_int(arg)
+        return int_res
+    except argparse.ArgumentTypeError:
+        return arg
+
+
+class AddrRange:
+    """A half-open address range, `[begin, end)`."""
+
+    def __init__(self, begin: int, end: int) -> None:
+        self.begin = begin
+        self.end = end
+
+    def __repr__(self) -> str:
+        return (self.begin, self.end).__repr__()
+
+
+def all_address_ranges() -> list[AddrRange]:
+    return [AddrRange(page.start, page.end) for page in pwndbg.aglib.vmmap.get()]
+
+
+def parse_address_range(section: str) -> list[AddrRange]:
+    """
+    Takes an argument describing a region of memory like:
+        + "any"/"*"     all pages
+        + "BEGIN:END"   the memory in [BEGIN, END)
+        + "some string" all pages whose objfile has "some string" as the substring
+
+    Returns a list of all ranges that match the description.
+
+    TODO: Maybe also allow "BEGIN-END" since bata24/gef uses that?
+
+    Raises:
+        ArgumentTypeError: if the parsing fails or there are no results
+    """
+    if section in ("*", "any"):
+        return all_address_ranges()
+
+    # TODO: handle page names that contain ':'.
+    if ":" in section:
+        try:
+            begin, end = section.split(":")
+            return [AddrRange(int(begin, 0), int(end, 0))]
+        except Exception:
+            raise argparse.ArgumentTypeError(
+                f'invalid address range "{pwndbg.color.red(section)}". expected format "BEGIN_ADDRESS:END_ADDRESS"'
+            )
+
+    # find all pages whose objfile contains the substring `section`
+    pages = [page for page in pwndbg.aglib.vmmap.get() if section in page.objfile]
+
+    if not pages:
+        raise argparse.ArgumentTypeError(
+            f'no page which contains "{pwndbg.color.red(section)}" in its name'
+        )
+
+    return [AddrRange(page.start, page.end) for page in pages]
 
 
 def func_name(function: Callable[P, T]) -> str:
     return function.__name__.replace("_", "-")
 
 
-def OnlyWhenLocal(function: Callable[P, T]) -> Callable[P, Optional[T]]:
+def OnlyWhenLocal(function: Callable[P, T]) -> Callable[P, T | None]:
     @functools.wraps(function)
-    def _OnlyWhenLocal(*a: P.args, **kw: P.kwargs) -> Optional[T]:
+    def _OnlyWhenLocal(*a: P.args, **kw: P.kwargs) -> T | None:
         if not pwndbg.aglib.remote.is_remote():
             return function(*a, **kw)
 
@@ -591,311 +885,122 @@ def OnlyWhenLocal(function: Callable[P, T]) -> Callable[P, Optional[T]]:
     return _OnlyWhenLocal
 
 
-def OnlyWithFile(function: Callable[P, T]) -> Callable[P, Optional[T]]:
+def OnlyWithFile(function: Callable[P, T]) -> Callable[P, T | None]:
     @functools.wraps(function)
-    def _OnlyWithFile(*a: P.args, **kw: P.kwargs) -> Optional[T]:
-        if pwndbg.aglib.proc.exe:
+    def _OnlyWithFile(*a: P.args, **kw: P.kwargs) -> T | None:
+        if pwndbg.aglib.proc.exe():
             return function(*a, **kw)
+        if pwndbg.aglib.qemu.is_qemu():
+            log.error("Could not determine the target binary on QEMU.")
         else:
-            if pwndbg.aglib.qemu.is_qemu():
-                log.error("Could not determine the target binary on QEMU.")
-            else:
-                log.error(f"{func_name(function)}: There is no file loaded.")
-            return None
+            log.error(f"{func_name(function)}: There is no file loaded.")
+        return None
 
     return _OnlyWithFile
 
 
-def OnlyWhenQemuKernel(function: Callable[P, T]) -> Callable[P, Optional[T]]:
+def OnlyWhenQemuKernel(function: Callable[P, T]) -> Callable[P, T | None]:
     @functools.wraps(function)
-    def _OnlyWhenQemuKernel(*a: P.args, **kw: P.kwargs) -> Optional[T]:
+    def _OnlyWhenQemuKernel(*a: P.args, **kw: P.kwargs) -> T | None:
         if pwndbg.aglib.qemu.is_qemu_kernel():
             return function(*a, **kw)
-        else:
-            log.error(
-                f"{func_name(function)}: This command may only be run when debugging the Linux kernel in QEMU."
-            )
-            return None
+        log.error(
+            f"{func_name(function)}: This command may only be run when debugging the Linux kernel in QEMU."
+        )
+        return None
 
     return _OnlyWhenQemuKernel
 
 
-def OnlyWhenUserspace(function: Callable[P, T]) -> Callable[P, Optional[T]]:
+def OnlyWhenUserspace(function: Callable[P, T]) -> Callable[P, T | None]:
     @functools.wraps(function)
-    def _OnlyWhenUserspace(*a: P.args, **kw: P.kwargs) -> Optional[T]:
+    def _OnlyWhenUserspace(*a: P.args, **kw: P.kwargs) -> T | None:
         if not pwndbg.aglib.qemu.is_qemu_kernel():
             return function(*a, **kw)
-        else:
-            log.error(
-                f"{func_name(function)}: This command may only be run when not debugging a QEMU kernel target."
-            )
-            return None
+        log.error(
+            f"{func_name(function)}: This command may only be run when not debugging a QEMU kernel target."
+        )
+        return None
 
     return _OnlyWhenUserspace
 
 
-def OnlyWithKernelDebugInfo(function: Callable[P, T]) -> Callable[P, Optional[T]]:
+def OnlyWithKernelDebugInfo(function: Callable[P, T]) -> Callable[P, T | None]:
     @functools.wraps(function)
-    def _OnlyWithKernelDebugInfo(*a: P.args, **kw: P.kwargs) -> Optional[T]:
+    def _OnlyWithKernelDebugInfo(*a: P.args, **kw: P.kwargs) -> T | None:
         if pwndbg.aglib.kernel.has_debug_info():
             return function(*a, **kw)
-        else:
-            log.error(
-                f"{func_name(function)}: This command may only be run when debugging a Linux kernel with debug info."
-            )
-            return None
+        log.error(
+            f"{func_name(function)}: This command may only be run when debugging a Linux kernel with debug info."
+        )
+        return None
 
     return _OnlyWithKernelDebugInfo
 
 
-def OnlyWithKernelDebugSymbols(function: Callable[P, T]) -> Callable[P, Optional[T]]:
+def OnlyWithKernelSymbols(function: Callable[P, T]) -> Callable[P, T | None]:
     @functools.wraps(function)
-    def _OnlyWithKernelDebugSymbols(*a: P.args, **kw: P.kwargs) -> Optional[T]:
+    def _OnlyWithKernelSymbols(*a: P.args, **kw: P.kwargs) -> T | None:
         if pwndbg.aglib.kernel.has_debug_symbols():
             return function(*a, **kw)
-        else:
-            log.error(
-                f"{func_name(function)}: This command may only be run when debugging a Linux kernel with debug symbols."
+        log.error(
+            f"{func_name(function)}: This command may only be run when debugging a Linux kernel with symbols.\n"
+            + message.hint(
+                "Check out vmlinux-to-elf to get them easily (https://github.com/marin-m/vmlinux-to-elf) or compile the kernel yourself."
             )
-            return None
+        )
+        return None
 
-    return _OnlyWithKernelDebugSymbols
+    return _OnlyWithKernelSymbols
 
 
-def OnlyWhenPagingEnabled(function: Callable[P, T]) -> Callable[P, Optional[T]]:
+def OnlyWhenPagingEnabled(function: Callable[P, T]) -> Callable[P, T | None]:
     @functools.wraps(function)
-    def _OnlyWhenPagingEnabled(*a: P.args, **kw: P.kwargs) -> Optional[T]:
-        if pwndbg.aglib.kernel.paging_enabled():
+    def _OnlyWhenPagingEnabled(*a: P.args, **kw: P.kwargs) -> T | None:
+        if pwndbg.aglib.kernel.paging.enabled:
             return function(*a, **kw)
-        else:
-            log.error(
-                f"{func_name(function)}: This command may only be run when paging is enabled."
-            )
-            return None
+        log.error(f"{func_name(function)}: This command may only be run when paging is enabled.")
+        return None
 
     return _OnlyWhenPagingEnabled
 
 
-def OnlyWhenRunning(function: Callable[P, T]) -> Callable[P, Optional[T]]:
+def WarnOnKernelConfigRandstruct(function: Callable[P, T]) -> Callable[P, T | None]:
     @functools.wraps(function)
-    def _OnlyWhenRunning(*a: P.args, **kw: P.kwargs) -> Optional[T]:
-        # TODO: Properly support OnlyWhenRunning without `gdblib`.
-        if pwndbg.aglib.proc.alive:
-            return function(*a, **kw)
-        else:
-            log.error(f"{func_name(function)}: The program is not being run.")
-            return None
-
-    return _OnlyWhenRunning
-
-
-def OnlyWithTcache(function: Callable[P, T]) -> Callable[P, Optional[T]]:
-    @functools.wraps(function)
-    def _OnlyWithTcache(*a: P.args, **kw: P.kwargs) -> Optional[T]:
-        assert isinstance(pwndbg.aglib.heap.current, GlibcMemoryAllocator)
-        if pwndbg.aglib.heap.current.has_tcache():
-            return function(*a, **kw)
-        else:
-            log.error(
-                f"{func_name(function)}: This version of GLIBC was not compiled with tcache support."
-            )
-            return None
-
-    return _OnlyWithTcache
-
-
-def OnlyWhenHeapIsInitialized(function: Callable[P, T]) -> Callable[P, Optional[T]]:
-    @functools.wraps(function)
-    def _OnlyWhenHeapIsInitialized(*a: P.args, **kw: P.kwargs) -> Optional[T]:
-        if pwndbg.aglib.heap.current is not None and pwndbg.aglib.heap.current.is_initialized():
-            return function(*a, **kw)
-        else:
-            log.error(f"{func_name(function)}: Heap is not initialized yet.")
-            return None
-
-    return _OnlyWhenHeapIsInitialized
-
-
-def _try2run_heap_command(function: Callable[P, T], *a: P.args, **kw: P.kwargs) -> T | None:
-    e = log.error
-    w = log.warning
-    # Note: We will still raise the error for developers when exception-* is set to "on"
-    try:
+    def _WarnOnKernelConfigRandstruct(*a: P.args, **kw: P.kwargs) -> T | None:
+        if (
+            not pwndbg.aglib.kernel.has_debug_info()
+            and "CONFIG_RANDSTRUCT" in pwndbg.aglib.kernel.kconfig_mod.kconfig()
+        ):
+            log.warning("command output may be inaccurate because CONFIG_RANDSTRUCT=y")
         return function(*a, **kw)
-    except SymbolUnresolvableError as err:
-        e(f"{func_name(function)}: Fail to resolve the symbol: `{err.symbol}`")
-        if "thread_arena" == err.symbol:
-            w(
-                "You are probably debugging a multi-threaded target without debug symbols, so we failed to determine which arena is used by the current thread.\n"
-                "To resolve this issue, you can use the `arenas` command to list all arenas, and use `set thread-arena <addr>` to set the current thread's arena address you think is correct.\n"
-            )
-        else:
-            w(
-                f"You can try to determine the libc symbols addresses manually and set them appropriately. For this, see the `heap-config` command output and set the config for `{err.symbol}`."
-            )
-        if pwndbg.config.exception_verbose or pwndbg.config.exception_debugger:
-            raise err
 
-        pwndbg.exception.inform_verbose_and_debug()
-    except Exception as err:
-        e(f"{func_name(function)}: An unknown error occurred when running this command.")
-        if isinstance(pwndbg.aglib.heap.current, HeuristicHeap):
-            w(
-                "Maybe you can try to determine the libc symbols addresses manually, set them appropriately and re-run this command. For this, see the `heap-config` command output and set the `main_arena`, `mp_`, `global_max_fast`, `tcache` and `thread_arena` addresses."
-            )
-        else:
-            w("You can try `set resolve-heap-via-heuristic force` and re-run this command.\n")
-        if pwndbg.config.exception_verbose or pwndbg.config.exception_debugger:
-            raise err
-
-        pwndbg.exception.inform_verbose_and_debug()
-    return None
+    return _WarnOnKernelConfigRandstruct
 
 
-def OnlyWithResolvedHeapSyms(function: Callable[P, T]) -> Callable[P, T | None]:
-    @functools.wraps(function)
-    def _OnlyWithResolvedHeapSyms(*a: P.args, **kw: P.kwargs) -> T | None:
-        e = log.error
-        w = log.warning
-        if (
-            isinstance(pwndbg.aglib.heap.current, HeuristicHeap)
-            and pwndbg.config.resolve_heap_via_heuristic == "auto"
-            and DebugSymsHeap().can_be_resolved()
-        ):
-            # In auto mode, we will try to use the debug symbols if possible
-            pwndbg.aglib.heap.current = DebugSymsHeap()
-        if (
-            pwndbg.aglib.heap.current is not None
-            and isinstance(pwndbg.aglib.heap.current, GlibcMemoryAllocator)
-            and pwndbg.aglib.heap.current.can_be_resolved()
-        ):
-            return _try2run_heap_command(function, *a, **kw)
-        else:
-            static = not pwndbg.dbg.selected_inferior().is_dynamically_linked()
-            if (
-                isinstance(pwndbg.aglib.heap.current, DebugSymsHeap)
-                and pwndbg.config.resolve_heap_via_heuristic == "auto"
-            ):
-                # In auto mode, if the debug symbols are not enough, we will try to use the heuristic if possible
-                heuristic_heap = HeuristicHeap()
-                if heuristic_heap.can_be_resolved():
-                    pwndbg.aglib.heap.current = heuristic_heap
-                    w(
-                        "pwndbg will try to resolve the heap symbols via heuristic now since we cannot resolve the heap via the debug symbols.\n"
-                        "This might not work in all cases. Use `help set resolve-heap-via-heuristic` for more details.\n"
-                    )
-                    return _try2run_heap_command(function, *a, **kw)
-                elif static:
-                    e(
-                        "Can't find GLIBC version required for this command to work since this is a statically linked binary"
-                    )
-                    w(
-                        "Please set the GLIBC version you think the target binary was compiled (using `set glibc <version>` command; e.g. 2.32) and re-run this command."
-                    )
-                else:
-                    e(
-                        "Can't find GLIBC version required for this command to work, maybe is because GLIBC is not loaded yet."
-                    )
-                    w(
-                        "If you believe the GLIBC is loaded or this is a statically linked binary. "
-                        "Please set the GLIBC version you think the target binary was compiled (using `set glibc <version>` command; e.g. 2.32) and re-run this command"
-                    )
-            elif (
-                isinstance(pwndbg.aglib.heap.current, DebugSymsHeap)
-                and pwndbg.config.resolve_heap_via_heuristic == "force"
-            ):
-                e(
-                    "You are forcing to resolve the heap symbols via heuristic, but we cannot resolve the heap via the debug symbols."
-                )
-                w("Use `set resolve-heap-via-heuristic auto` and re-run this command.")
-            elif pwndbg.glibc.get_version() is None:
-                if static:
-                    e("Can't resolve the heap since the GLIBC version is not set.")
-                    w(
-                        "Please set the GLIBC version you think the target binary was compiled (using `set glibc <version>` command; e.g. 2.32) and re-run this command."
-                    )
-                else:
-                    e(
-                        "Can't find GLIBC version required for this command to work, maybe is because GLIBC is not loaded yet."
-                    )
-                    w(
-                        "If you believe the GLIBC is loaded or this is a statically linked binary. "
-                        "Please set the GLIBC version you think the target binary was compiled (using `set glibc <version>` command; e.g. 2.32) and re-run this command"
-                    )
-            else:
-                # Note: Should not see this error, but just in case
-                e("An unknown error occurred when resolved the heap.")
-                pwndbg.exception.inform_report_issue(
-                    "An unknown error occurred when resolved the heap"
-                )
-        return None
-
-    return _OnlyWithResolvedHeapSyms
-
-
-def sloppy_gdb_parse(s: str) -> int | str:
-    """
-    This function should be used as ``argparse.ArgumentParser`` .add_argument method's `type` helper.
-
-    This makes the type being parsed as gdb value and if that parsing fails,
-    a string is returned.
-
-    :param s: String.
-    :return: Whatever gdb.parse_and_eval returns or string.
-    """
-
-    frame = pwndbg.dbg.selected_frame()
-    target: pwndbg.dbg_mod.Frame | pwndbg.dbg_mod.Process = (
-        frame if frame else pwndbg.dbg.selected_inferior()
-    )
-    assert target, "Reached command expression evaluation with no frame or inferior"
-
-    try:
-        val = pwndbg.aglib.symbol.lookup_symbol(s) or target.evaluate_expression(s)
-        if val.type.code == pwndbg.dbg_mod.TypeCode.FUNC:
-            return int(val.address)
-        return int(val)
-    except (TypeError, pwndbg.dbg_mod.Error):
-        return s
-
-
-def AddressExpr(s: str) -> int:
-    """
-    Parses an address expression. Returns an int.
-    """
-    val = sloppy_gdb_parse(s)
-
-    if not isinstance(val, int):
-        raise argparse.ArgumentTypeError(f"Incorrect address (or GDB expression): {s}")
-
-    return val
-
-
-def HexOrAddressExpr(s: str) -> int:
-    """
-    Parses string as hexadecimal int or an address expression. Returns an int.
-    (e.g. '1234' will return 0x1234)
-    """
-    try:
-        return int(s, 16)
-    except ValueError:
-        return AddressExpr(s)
+def OnlyWhenRunning(
+    func_when_no_kwargs: Callable[P, T] | None = None, *, allow_core: bool = True
+) -> Callable[[Callable[P, T]], Callable[P, T]] | Callable[P, T]:
+    # CommandObj.invoke reads this attribute before argparse so default
+    # arguments like "$sp"/"$rip" don't blow up with cryptic resolution
+    # errors when the program isn't running. See #1462.
+    if func_when_no_kwargs is None:
+        return functools.partial(OnlyWhenRunning, allow_core=allow_core)  # type: ignore[return-value]
+    func_when_no_kwargs._pwndbg_only_when_running_allow_core = allow_core  # type: ignore[attr-defined]
+    return func_when_no_kwargs
 
 
 def load_commands() -> None:
     # pylint: disable=import-outside-toplevel
-    import pwndbg.dbg
+    import pwndbg.dbg_mod
 
     if pwndbg.dbg.is_gdblib_available():
         import pwndbg.commands.ai
         import pwndbg.commands.attachp
-        import pwndbg.commands.binja_functions
         import pwndbg.commands.branch
         import pwndbg.commands.cymbol
-        import pwndbg.commands.got
+        import pwndbg.commands.glibc_malloc_tracking
         import pwndbg.commands.got_tracking
-        import pwndbg.commands.ptmalloc2_tracking
-        import pwndbg.commands.ida
         import pwndbg.commands.ignore
         import pwndbg.commands.ipython_interactive
         import pwndbg.commands.killthreads
@@ -903,13 +1008,13 @@ def load_commands() -> None:
         import pwndbg.commands.reload
         import pwndbg.commands.ropper
         import pwndbg.commands.segments
+        import pwndbg.commands.updown
 
     import pwndbg.commands.argv
     import pwndbg.commands.aslr
     import pwndbg.commands.asm
     import pwndbg.commands.auxv
     import pwndbg.commands.binder
-    import pwndbg.commands.binja
     import pwndbg.commands.buddydump
     import pwndbg.commands.canary
     import pwndbg.commands.checksec
@@ -919,19 +1024,22 @@ def load_commands() -> None:
     import pwndbg.commands.context
     import pwndbg.commands.cpsr
     import pwndbg.commands.cyclic
+    import pwndbg.commands.decompiler_integration
     import pwndbg.commands.dev
     import pwndbg.commands.distance
     import pwndbg.commands.dt
     import pwndbg.commands.dumpargs
     import pwndbg.commands.elf
+    import pwndbg.commands.errno
+    import pwndbg.commands.exithandlers
     import pwndbg.commands.flags
     import pwndbg.commands.gdt
-    import pwndbg.commands.ghidra
+    import pwndbg.commands.glibc_malloc
     import pwndbg.commands.godbg
+    import pwndbg.commands.got
     import pwndbg.commands.hex2ptr
     import pwndbg.commands.hexdump
     import pwndbg.commands.hijack_fd
-    import pwndbg.commands.integration
     import pwndbg.commands.jemalloc
     import pwndbg.commands.kbase
     import pwndbg.commands.kbpf
@@ -953,12 +1061,12 @@ def load_commands() -> None:
     import pwndbg.commands.linkmap
     import pwndbg.commands.mallocng
     import pwndbg.commands.memoize
-    import pwndbg.commands.misc
     import pwndbg.commands.mmap
     import pwndbg.commands.mprotect
     import pwndbg.commands.msr
     import pwndbg.commands.nearpc
     import pwndbg.commands.next
+    import pwndbg.commands.objc
     import pwndbg.commands.onegadget
     import pwndbg.commands.p2p
     import pwndbg.commands.paging
@@ -969,16 +1077,18 @@ def load_commands() -> None:
     import pwndbg.commands.probeleak
     import pwndbg.commands.procinfo
     import pwndbg.commands.profiler
-    import pwndbg.commands.ptmalloc2
+    import pwndbg.commands.pwndbg_
     import pwndbg.commands.radare2
     import pwndbg.commands.retaddr
     import pwndbg.commands.rizin
     import pwndbg.commands.rop
     import pwndbg.commands.saved_register_frames
     import pwndbg.commands.search
+    import pwndbg.commands.setrlimit
     import pwndbg.commands.sigreturn
     import pwndbg.commands.slab
     import pwndbg.commands.spray
+    import pwndbg.commands.stackvis
     import pwndbg.commands.start
     import pwndbg.commands.strings
     import pwndbg.commands.telescope

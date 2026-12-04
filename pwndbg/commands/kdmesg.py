@@ -15,8 +15,12 @@ from __future__ import annotations
 import argparse
 import time
 
-import pwndbg.color.message as message
+import pwndbg.aglib.memory
+import pwndbg.aglib.symbol
+import pwndbg.aglib.typeinfo
 import pwndbg.commands
+import pwndbg.dbg_mod
+from pwndbg.color import message
 
 parser = argparse.ArgumentParser(description="Displays the kernel ring buffer (dmesg) contents.")
 
@@ -89,7 +93,7 @@ def kdmesg(ctime: bool = False) -> None:
 
             # Skip non-committed or non-finalized records, indicated by the state variable.
             state = 3 & (int(desc["state_var"]["counter"]) >> desc_flags_shift)
-            if state != 1 and state != 2:  # desc_committed or desc_finalized
+            if state not in {1, 2}:  # desc_committed or desc_finalized
                 if did == head_id:
                     break
                 did = (did + 1) & desc_id_mask
@@ -112,8 +116,7 @@ def kdmesg(ctime: bool = False) -> None:
                 text_start = begin + size_long
                 text_len = int(info["text_len"])
 
-                if end - text_start < text_len:
-                    text_len = end - text_start
+                text_len = min(text_len, end - text_start)
 
                 text_data = pwndbg.aglib.memory.read(text_data_addr + text_start, text_len)
                 text = text_data.decode(encoding="utf8", errors="replace")
@@ -144,7 +147,7 @@ def kdmesg(ctime: bool = False) -> None:
                 epoch_time = int(tk_core["timekeeper"]["xtime_sec"])
 
                 for line in text.splitlines():
-                    print(f"[{time.ctime(int(info['ts_nsec'] ) / 1e9 + epoch_time)}] {line}")
+                    print(f"[{time.ctime(int(info['ts_nsec']) / 1e9 + epoch_time)}] {line}")
             else:
                 for line in text.splitlines():
                     print(f"[{int(info['ts_nsec']) / 1e9:12.6f}] {line}")
@@ -153,6 +156,6 @@ def kdmesg(ctime: bool = False) -> None:
                 break
             did = (did + 1) & desc_id_mask
 
-    except pwndbg.dbg_mod.Error as e:
+    except pwndbg.dbg_mod.DebuggerError as e:
         print(message.error(f"ERROR: {e}"))
         return

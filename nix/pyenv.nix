@@ -3,8 +3,8 @@
   inputs,
   python3 ? pkgs.python3,
   isDev ? false,
-  isLLDB ? false,
   isEditable ? false,
+  groups,
   ...
 }:
 let
@@ -22,6 +22,7 @@ let
 
   pkgsNeedSetuptools = [
     "capstone"
+    "capstone6pwndbg"
     "unicorn"
     "parso"
     "paramiko"
@@ -45,8 +46,8 @@ let
     "requests"
     "six"
     "sortedcontainers"
-    "python-dateutil"
     "tabulate"
+    "tzdata"
     "wcwidth"
     "ropgadget"
     "zstandard"
@@ -77,9 +78,21 @@ let
     "coverage"
     "mypy-extensions"
     "pytest"
-    "pytest-cov"
     "mypy"
     "vermin"
+    # decomp2dbg deps
+    "decomp2dbg"
+    "ghidra-bridge"
+    "jfx-bridge"
+    "tqdm"
+    "toml"
+    "libbs"
+    "networkx"
+    "jpype1"
+    "pyhidra"
+    "ply"
+    # end of decomp2dbg deps
+    "niche-elf"
   ];
   pkgsNeedFlitcore = [
     "typing-extensions"
@@ -89,6 +102,7 @@ let
     "ptyprocess"
     "pathspec"
     "markdown-it-py"
+    "ipython-pygments-lexers"
   ];
   pkgsNeedHatchling = [
     "traitlets"
@@ -97,12 +111,18 @@ let
     "plumbum"
     "rpyc"
     "iniconfig"
+    # decomp2dbg deps
+    "decomp2dbg"
+    "filelock"
+    # end of decomp2dbg deps
+  ];
+  pkgsNeedHatchlingFancyReadme = [
+    "python-dateutil"
   ];
   pkgsNeedPoetry = [
     "pt"
     "rich"
     "sortedcontainers-stubs"
-    "isort"
   ];
 
   genPkgsNeeded =
@@ -124,6 +144,11 @@ let
     (genPkgsNeeded pkgsNeedSetuptools [ "setuptools" ] final prev)
     // (genPkgsNeeded pkgsNeedFlitcore [ "flit-core" ] final prev)
     // (genPkgsNeeded pkgsNeedHatchling [ "hatchling" "hatch-vcs" ] final prev)
+    // (genPkgsNeeded pkgsNeedHatchlingFancyReadme [
+      "hatchling"
+      "hatch-vcs"
+      "hatch-fancy-pypi-readme"
+    ] final prev)
     // (genPkgsNeeded pkgsNeedPoetry [ "poetry-core" ] final prev);
 
   dummy = pkgs.runCommand "dummy" { } "mkdir $out";
@@ -133,30 +158,17 @@ let
     paramiko = dummy;
     pip = dummy;
     uv = dummy;
-    gdb-for-pwndbg = dummy;
-    lldb-for-pwndbg = dummy;
 
     # ziglang is only supported on few platforms
-    ziglang =
-      if
-        (
-          pkgs.stdenv.hostPlatform.isDarwin
-          || (pkgs.stdenv.hostPlatform.isLinux && pkgs.stdenv.hostPlatform.isx86)
-          || (pkgs.stdenv.hostPlatform.isLinux && pkgs.stdenv.hostPlatform.isAarch)
-          || (pkgs.stdenv.hostPlatform.isLinux && pkgs.stdenv.hostPlatform.isS390x)
-          || (pkgs.stdenv.hostPlatform.isLinux && pkgs.stdenv.hostPlatform.isRiscV64)
-          || (
-            pkgs.stdenv.hostPlatform.isLinux
-            && pkgs.stdenv.hostPlatform.isPower64
-            && pkgs.stdenv.hostPlatform.isLittleEndian
-          )
-        )
-      then
-        prev.ziglang.override {
-          sourcePreference = "wheel";
-        }
-      else
-        dummy;
+    ziglang = prev.ziglang.override {
+      sourcePreference = "wheel";
+    };
+
+    # platformdirs >= 4.14.6 builds with the python-sbom hatch hook, which build-system-pkgs
+    # doesn't have. It is pure Python, so just use the wheel.
+    platformdirs = prev.platformdirs.override {
+      sourcePreference = "wheel";
+    };
 
     psutil = pkgs.callPackage (
       {
@@ -171,7 +183,13 @@ let
           buildInputs = [ python3 ];
         }
         // lib.optionalAttrs stdenv.hostPlatform.isDarwin {
-          NIX_CFLAGS_COMPILE = "-DkIOMainPortDefault=0";
+          postPatch = ''
+            # stick to the old SDK name for now
+            # https://developer.apple.com/documentation/iokit/kiomasterportdefault/
+            # https://developer.apple.com/documentation/iokit/kiomainportdefault/
+            substituteInPlace psutil/arch/osx/cpu.c \
+              --replace-fail kIOMainPortDefault kIOMasterPortDefault
+          '';
         }
       )
     ) { };
@@ -182,6 +200,21 @@ let
         stdenv,
       }:
       prev.capstone.overrideAttrs (
+        old:
+        lib.optionalAttrs (isBuildSource old) {
+          nativeBuildInputs = old.nativeBuildInputs ++ [
+            cmake
+          ];
+        }
+      )
+    ) { };
+
+    capstone6pwndbg = pkgs.callPackage (
+      {
+        cmake,
+        stdenv,
+      }:
+      prev.capstone6pwndbg.overrideAttrs (
         old:
         lib.optionalAttrs (isBuildSource old) {
           nativeBuildInputs = old.nativeBuildInputs ++ [
@@ -267,6 +300,93 @@ let
           ];
       })
     ) { };
+
+    jfx-bridge = pkgs.callPackage (
+      { stdenv }:
+      prev.jfx-bridge.overrideAttrs (old: {
+        postPatch = ''
+          substituteInPlace ./setup.py \
+            --replace-fail 'git describe --tags' 'echo ${old.version}'
+        '';
+      })
+    ) { };
+
+    jpype1 = pkgs.callPackage (
+      {
+        python3,
+        cmake,
+        stdenv,
+      }:
+      prev.jpype1.overrideAttrs (
+        old:
+        {
+          buildInputs =
+            (old.buildInputs or [ ])
+            ++ lib.optionals isCross [
+              python3
+            ];
+        }
+        # jpype1 >= 1.8 ships org.jpype.jar in the sdist and builds with a bundled jni.h,
+        # so only cmake + scikit-build-core are needed (no JDK/ant).
+        // lib.optionalAttrs ((isBuildSource old) && lib.versionAtLeast old.version "1.8") {
+          nativeBuildInputs =
+            old.nativeBuildInputs
+            ++ [
+              cmake
+            ]
+            ++ final.resolveBuildSystem { scikit-build-core = [ ]; };
+        }
+        # Fixes for cross builds:
+        # - scikit-build-core passes the include dir of the build-platform interpreter to CMake
+        #   (e.g. "LONG_BIT definition appears wrong" on 32-bit targets),
+        # - the post-build linkage check calls an unprefixed `readelf`.
+        // lib.optionalAttrs ((isBuildSource old) && isCross) {
+          env = (old.env or { }) // {
+            CMAKE_ARGS = "-DPython3_INCLUDE_DIR=${python3}/include/${python3.libPrefix}";
+          };
+          postPatch = (old.postPatch or "") + ''
+            substituteInPlace native/CMakeLists.txt \
+              --replace-fail 'readelf -d' '${stdenv.cc.targetPrefix}readelf -d'
+          '';
+        }
+      )
+    ) { };
+
+    ghidra-bridge = pkgs.callPackage (
+      { }:
+      prev.ghidra-bridge.overrideAttrs (old: {
+        postPatch = ''
+          substituteInPlace ./setup.py \
+            --replace-fail 'git describe --tags' 'echo ${old.version}'
+        '';
+      })
+    ) { };
+
+    gdb-for-pwndbg = pkgs.callPackage (
+      { python3, autoPatchelfHook }:
+      prev.gdb-for-pwndbg.overrideAttrs (old: {
+        nativeBuildInputs = builtins.filter (x: x != autoPatchelfHook) old.nativeBuildInputs;
+        postFixup = ''
+          for f in ${python3}/lib/libpython*; do
+            name=$(basename "$f")
+            ln -s "$f" "$out/lib/$name";
+          done
+        '';
+      })
+    ) { };
+
+    lldb-for-pwndbg = pkgs.callPackage (
+      { python3, autoPatchelfHook }:
+      prev.lldb-for-pwndbg.overrideAttrs (old: {
+        nativeBuildInputs = builtins.filter (x: x != autoPatchelfHook) old.nativeBuildInputs;
+        postFixup = ''
+          for f in ${python3}/lib/libpython*; do
+            name=$(basename "$f")
+            ln -s "$f" "$out/lib/$name";
+          done
+        '';
+      })
+    ) { };
   };
 
   overlays = lib.composeManyExtensions [
@@ -321,30 +441,29 @@ let
   pyenv = pythonSet.mkVirtualEnv "pwndbg-env" {
     pwndbg =
       [ ]
-      ++ lib.optionals isLLDB [
-        "lldb"
-      ]
       ++ lib.optionals isDev [
         "dev"
         "tests"
         # We don't need linters in "dev" build
         # "lint"
-      ];
+      ]
+      ++ groups;
   };
 
   pyenvEditable = editablePythonSet.mkVirtualEnv "pwndbg-editable-env" {
     pwndbg =
       [ ]
-      ++ lib.optionals isLLDB [
-        "lldb"
-      ]
-      ++ lib.optionals (!isLLDB) [
-        "gdb"
-      ]
       ++ lib.optionals isDev [
         "dev"
         "tests"
-      ];
+      ]
+      ++ groups;
   };
+
+  final = (if isEditable then pyenvEditable else pyenv).overrideAttrs (old: {
+    meta = {
+      python3 = python3;
+    };
+  });
 in
-if isEditable then pyenvEditable else pyenv
+final
